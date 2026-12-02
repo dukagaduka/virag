@@ -18,6 +18,12 @@ key); `/enroll` and `/revision*` need `Authorization: Bearer <VIRAG_ADMIN_API_KE
 omit the header — add `-H "Authorization: Bearer $VIRAG_API_KEY"` (or the admin key). An
 OpenAI SDK takes `VIRAG_API_KEY` as its `api_key`. See [SECURITY.md](SECURITY.md).
 
+**Request id.** Every answer — an error and a stream too — carries `X-Request-ID`. Send
+your own in the same header (up to 64 of `A-Z a-z 0-9 . _ -`) and it is kept; anything
+else is replaced by a fresh one. The id is in every log line virag writes for the
+request and is sent on to the tiler, the retriever, the reranker and the VLM, so one
+request can be followed through all of their logs.
+
 ---
 
 ## `POST /v1/chat/completions`

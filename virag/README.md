@@ -87,6 +87,7 @@ virag/
   rag.py             Rag: the tiles a question is answered from — the `rag` field, retrieval, integrity check, rerank, injection
   errors.py          ApiError, its factories by status + the uniform {"error": {...}} envelope
   metrics.py         Prometheus metrics (/metrics); middleware.py counts and times every request
+  request_id.py      the request's id: in every log line, sent on to the upstreams, returned as X-Request-ID
   api/               chat_completions, models, enroll, revision, ops, auth
   clients/           retriever_client, reranker_client, qdrant_store, valkey_store, tiler_client, vlm_client
 docs/                documentation (see the table above)

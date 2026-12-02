@@ -23,6 +23,8 @@ import orjson
 from pydantic import Field, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .request_id import RequestIdLog
+
 # Pixel-tier constants that are not env-tunable but do change output bytes.
 RESIZE_FILTER = "LANCZOS"
 JPEG_SUBSAMPLING = 2  # 4:2:0, pinned explicitly (Pillow's default is quality-dependent)
@@ -37,12 +39,16 @@ class ConfigError(RuntimeError):
 
 
 def configure_logging() -> None:
-    """Send structured logs to stdout at the LOG_LEVEL from the environment."""
+    """Send structured logs to stdout at the LOG_LEVEL from the environment; every line
+    names the request it was written for."""
     logging.basicConfig(
         level=os.environ.get("TILER_LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        format="%(asctime)s %(levelname)-8s %(name)s [%(request_id)s]: %(message)s",
         stream=sys.stdout,
     )
+
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(RequestIdLog())
 
 
 class _Section(BaseSettings):

@@ -20,6 +20,7 @@ import httpx2
 import orjson
 
 from virag import metrics
+from virag.request_id import RequestId
 from virag.errors import ApiError, not_found, not_ready, unprocessable
 from virag.settings import HttpSettings, UpstreamSettings
 
@@ -169,11 +170,12 @@ class HttpService(ABC):
         The final response is returned whatever its status, so passthrough callers
         can relay it verbatim. A `stream=True` response must be closed by the caller.
         A `json=` body is serialized once, by orjson, and reused by every attempt.
+        The request carries the id of the request it is made for (`X-Request-ID`).
         """
         attempts = self.max_retries + 1 if retry else 1
         attempt = 0
 
-        kwargs = self._encode_json(kwargs)
+        kwargs = self._named(self._encode_json(kwargs))
 
         retryable = self.RETRY_ERRORS + (httpx2.ReadTimeout,) if retry_read_timeouts else self.RETRY_ERRORS
 
@@ -311,6 +313,17 @@ class HttpService(ABC):
                 f"Cannot decode {response.url} response or unexpected response structure during {action}",
                 base_message=str(e),
             ) from e
+
+
+    @staticmethod
+    def _named(kwargs: dict) -> dict:
+        """The request with the id of what it is made for, so the upstream's log names it too."""
+        request_id = RequestId.current()
+
+        if request_id is None:
+            return kwargs
+
+        return {**kwargs, "headers": {**(kwargs.get("headers") or {}), RequestId.HEADER: request_id}}
 
 
     @staticmethod

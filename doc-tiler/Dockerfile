@@ -169,7 +169,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # tini reaps the zombie Chromium/renderer processes a PID-1 Python would leak.
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/tiler-entrypoint"]
-CMD ["uvicorn", "tiler.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+CMD ["uvicorn", "tiler.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--no-access-log"]
 
 
 # ---------------------------------------------------------------------------

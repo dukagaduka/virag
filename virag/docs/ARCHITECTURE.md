@@ -454,6 +454,7 @@ virag/
   errors.py          # ApiError, its factories by status (conflict, unprocessable, not_ready, …) + the uniform {"error": {...}} envelope
   metrics.py         # the Prometheus metrics virag exposes at /metrics
   middleware.py      # RequestMetrics: every request counted and timed by its declared route
+  request_id.py      # RequestId: the request's id — from the caller or made, in every log line, sent to the upstreams, returned with the answer
   responses.py       # OrjsonResponse, the app-wide default response class
   utils.py           # non-domain helpers (gather, cancel, every, chunked, unavailable_as_503, MultipartFields)
   api/

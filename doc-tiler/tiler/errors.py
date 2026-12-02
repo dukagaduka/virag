@@ -9,6 +9,7 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .request_id import RequestId
 from .responses import OrjsonResponse
 
 log = logging.getLogger("tiler.errors")
@@ -165,9 +166,13 @@ def install_error_handlers(app: Any) -> None:
         # to the log only: exception text can carry paths, URLs or document content.
         log.exception("unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
 
+        # Answered outside the middleware, so the id is put on by hand.
+        request_id = RequestId.current()
+
         return OrjsonResponse(
             status_code=500,
             content={"error": {"code": "INTERNAL_ERROR", "message": "Internal error; see the tiler log."}},
+            headers={RequestId.HEADER: request_id} if request_id else None,
         )
 
 

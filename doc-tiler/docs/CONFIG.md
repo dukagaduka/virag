@@ -96,7 +96,7 @@ the service serves; meanwhile data routes answer `503 NOT_READY`. See
 | `TILER_BLOB_DIR` | `/data/blobs` | Content-addressed blob root. |
 | `TILER_TMP_DIR` | `<TILER_BLOB_DIR>/../tmp` | Scratch dir for MHTML archive temp files. |
 | `TILER_METADATA_SCHEMA_PATH` | `/config/metadata_schema.yaml` | Declared indexed-metadata schema (below). |
-| `TILER_LOG_LEVEL` | `INFO` | Logging level. |
+| `TILER_LOG_LEVEL` | `INFO` | Logging level. Lines are `<time> <level> <logger> [<request id>]: <message>`; one `tiler.access` line per request (`GET /doc/…/tiles/0 200 0.012s`), probes and scrapes at `DEBUG`. |
 
 ## API key
 

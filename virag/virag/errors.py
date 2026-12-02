@@ -1,8 +1,13 @@
+import logging
 from typing import Any
 
 from fastapi import FastAPI, Request
 
+from virag.request_id import RequestId
 from virag.responses import OrjsonResponse
+
+
+log = logging.getLogger("virag.errors")
 
 
 class ApiError(Exception):
@@ -95,6 +100,16 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def _handle_unexpected(request: Request, exc: Exception) -> OrjsonResponse:
+        # Answered outside the middleware, so the id is put on by hand; and logged here,
+        # where the line names the request.
+        log.exception("unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+
         err = ApiError(status_code=500, message="Internal server error")
-        return OrjsonResponse(status_code=err.status_code, content=err.body())
+        request_id = RequestId.current()
+
+        return OrjsonResponse(
+            status_code=err.status_code,
+            content=err.body(),
+            headers={RequestId.HEADER: request_id} if request_id else None,
+        )
 

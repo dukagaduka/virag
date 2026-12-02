@@ -21,6 +21,7 @@ from virag.enroll import Enroller
 from virag.middleware import RequestMetrics
 from virag.rag import Rag
 from virag.reconcile import Reconciler
+from virag.request_id import RequestId, RequestIdLog
 from virag.revision import RevisionManager
 from virag.utils import cancel, every
 from virag.api import enroll as enroll_api
@@ -38,12 +39,16 @@ DESCRIPTION = "OpenAI-compatible /v1 proxy that enables pixel-RAG over Qdrant + 
 
 
 def configure_logging() -> None:
-    """Send structured logs to stdout at the LOG_LEVEL from the environment."""
+    """Send structured logs to stdout at the LOG_LEVEL from the environment; every line
+    names the request it was written for."""
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
-        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        format="%(asctime)s %(levelname)-8s %(name)s [%(request_id)s]: %(message)s",
         stream=sys.stdout,
     )
+
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(RequestIdLog())
 
 
 async def _require_dependency(name: str, coro) -> None:
@@ -165,8 +170,9 @@ async def lifespan(app: FastAPI):
             """What a process repairs at startup and then on the reconcile interval: a
             job left after its alias move, then the enrolls (in the process leading
             reconcile)."""
-            await revision.resume_orphaned()
-            await reconciler.run()
+            with RequestId.scope("upkeep"):
+                await revision.resume_orphaned()
+                await reconciler.run()
 
         # Repair what an earlier crash left before serving.
         await upkeep()
@@ -228,8 +234,9 @@ def create_app() -> FastAPI:
 
 
 def install_middleware(app: FastAPI) -> None:
-    """What wraps every request: its metrics."""
+    """What wraps every request: its id, outermost, then its metrics."""
     app.add_middleware(RequestMetrics)
+    app.add_middleware(RequestId)
 
 
 def include_routers(app: FastAPI) -> None:

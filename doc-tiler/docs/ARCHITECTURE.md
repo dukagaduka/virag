@@ -575,6 +575,7 @@ tiler/
   volume.py          # Volume.open: the DB and the blob dir opened, bound to their geometry (service_meta), indexed by the schema
   preflight.py       # standalone startup validation (runs before uvicorn): opens the volume as the service will
   media.py  metrics.py  errors.py  models.py  responses.py  # mime sniff, Prometheus, error envelope, pydantic, orjson response
+  request_id.py      # RequestId: the request's id (X-Request-ID, virag sends its own) in every log line and on every answer; the access line
   api/  deps.py  ingest.py  tiles.py  docs.py  metadata.py  search.py  revision.py  ops.py
   render/ renderer.py   # Renderer: the one way from a document's file to its tiles; records the renders
           documents.py  # what gets rendered: WorkerDocument (PDF, images), MhtmlDocument (Chromium)

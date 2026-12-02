@@ -199,7 +199,13 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   | `virag_reconcile_leader`, `virag_reconcile_seconds`, `virag_reconcile_docs_total{action}` | Reconcile: who leads, how long a pass takes, `dangling` / `quarantined` / `healed` / `dropped` / `failed` docs. |
   | `virag_revision_running{kind}`, `virag_revision_jobs_total{kind,state}`, `virag_revision_docs_total{result}` | Revision and rollback jobs of this process. |
   | `process_*`, `python_gc_*` | Memory, CPU and file descriptors of the process. |
-- **Logs** — structured lines to stdout at `LOG_LEVEL` (default `INFO`). Notable lines: the
+- **Logs** — structured lines to stdout at `LOG_LEVEL` (default `INFO`):
+  `<time> <level> <logger> [<request id>]: <message>`. The id is the request's
+  `X-Request-ID` (`-` outside any request; `upkeep-…` for a periodic upkeep pass and
+  whatever it starts; a revision job keeps the id of the request that started it), and
+  the tiler writes the same id for the calls virag makes to it. One `virag.access` line
+  per request says how it ended — `POST /enroll 200 0.412s`; probes and scrapes are
+  `DEBUG`. uvicorn's own access log is off: it cannot name the request. Notable lines: the
   `ready: …` summary at startup (all backends + `render_version`), `lease: <token>
   (<host>/<pid>)` naming the process in Valkey, `<key>: taken over from dead process` when a
   revision job, the reconcile lead or a document being enrolled moves, `lease: … expired` (critical) when a process

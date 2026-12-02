@@ -24,6 +24,7 @@ from .metadata import MetadataSchema, SchemaError
 from .render.pool import RenderPool
 from .render.params import RenderParams
 from .render.renderer import Renderer
+from .request_id import RequestId
 from .responses import OrjsonResponse
 from .revision import Revision
 from .tiles import Tiles
@@ -146,6 +147,7 @@ def create_app() -> FastAPI:
         default_response_class=OrjsonResponse,
     )
     install_error_handlers(app)
+    app.add_middleware(RequestId)
 
     # Every route needs TILER_API_KEY but the probes and metrics; data routes are also
     # gated by the revision, while ops and /revision itself always answer.

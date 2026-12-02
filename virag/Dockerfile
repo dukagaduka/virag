@@ -39,4 +39,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 
 # --timeout-graceful-shutdown stays under compose's stop_grace_period, so a long stream
 # open at `docker stop` cannot hold the shutdown (and the lease release) past SIGKILL.
-CMD ["uvicorn", "virag.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--timeout-graceful-shutdown", "20"]
+CMD ["uvicorn", "virag.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--no-access-log", "--timeout-graceful-shutdown", "20"]
