@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 
+from virag import metrics
 from virag.clients.qdrant_store import QdrantStore
 from virag.clients.tiler_client import TilerClient
 from virag.coordination import Coordinator, EnrollInProgress
@@ -54,13 +55,17 @@ class Reconciler:
     async def run(self) -> None:
         """Run one reconcile pass if this process leads reconcile: enforce the invariant,
         then finish abandoned enrolls."""
-        if not await self.coordinator.lead_reconcile():
+        leads = await self.coordinator.lead_reconcile()
+        metrics.RECONCILE_LEADER.set(int(leads))
+
+        if not leads:
             log.debug("reconcile: led by another process")
 
             return
 
-        await self.enforce_subset()
-        await self.finish_abandoned()
+        with metrics.RECONCILE_SECONDS.time():
+            await self.enforce_subset()
+            await self.finish_abandoned()
 
 
     async def enforce_subset(self, *, collection: str | None = None) -> int:
@@ -91,6 +96,9 @@ class Reconciler:
 
         await self.store.delete_by_docs(sorted(stale), collection=collection)
 
+        metrics.RECONCILE_DOCS.labels("dangling").inc(len(dangling))
+        metrics.RECONCILE_DOCS.labels("quarantined").inc(len(quarantined))
+
         return len(stale)
 
 
@@ -119,17 +127,20 @@ class Reconciler:
                 if self.self_heal and doc.embeddable:
                     await self.enroller.enroll_stored(doc_id)
                     healed += 1
+                    metrics.RECONCILE_DOCS.labels("healed").inc()
 
                 else:
                     # No servable tiles (the tiler doc is incomplete or quarantined), or
                     # self-heal is off: only a re-enroll restores it.
                     await self.enroller.drop(doc_id)
+                    metrics.RECONCILE_DOCS.labels("dropped").inc()
                     log.info("reconcile: doc_id=%s left for re-enroll", doc_id)
 
             except EnrollInProgress:
                 log.info("reconcile: doc_id=%s is being enrolled; left to its enroll", doc_id)
 
             except Exception as e:  # noqa: BLE001 - one doc must not stop the pass; it stays pending
+                metrics.RECONCILE_DOCS.labels("failed").inc()
                 log.error("reconcile: self-heal failed for doc_id=%s: %r", doc_id, e)
 
         log.info("reconcile: self-healed %d doc(s)", healed)

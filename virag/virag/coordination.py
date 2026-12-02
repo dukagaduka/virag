@@ -36,6 +36,7 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Iterable
 
+from virag import metrics
 from virag.clients.qdrant_store import QdrantStore
 from virag.clients.valkey_store import ValkeyStore
 from virag.errors import ApiError
@@ -105,6 +106,7 @@ class Coordinator:
                 renewed = await self.valkey.set_ttl(self._lease_key(self.token), self.identity, self.ttl, xx=True)
 
             except ApiError as e:
+                metrics.LEASE_RENEW_FAILURES.inc()
                 log.warning("lease: cannot renew (%s); retrying", e.message)
                 continue
 

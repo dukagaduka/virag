@@ -14,7 +14,7 @@ how sources are returned. Base URL in examples: `http://localhost:48000`.
 
 **Authentication.** `/v1/*` needs `Authorization: Bearer <VIRAG_API_KEY>` (or the admin
 key); `/enroll` and `/revision*` need `Authorization: Bearer <VIRAG_ADMIN_API_KEY>`.
-`/health` and `/ready` are open; an empty key leaves its routes open. The examples below
+`/health`, `/ready` and `/metrics` are open; an empty key leaves its routes open. The examples below
 omit the header — add `-H "Authorization: Bearer $VIRAG_API_KEY"` (or the admin key). An
 OpenAI SDK takes `VIRAG_API_KEY` as its `api_key`. See [SECURITY.md](SECURITY.md).
 
@@ -274,6 +274,7 @@ upstream lists no such entry or does not answer, a minimal
 |---|---|
 | `GET /health` | Liveness — always `{"status":"ok"}`, touches nothing; the container `HEALTHCHECK`. |
 | `GET /ready` | Readiness — `200 {"status":"ready"}` once all backends are wired; `503 {"status":"not ready","missing":[…]}` otherwise. |
+| `GET /metrics` | Prometheus metrics of this process (text exposition); the list is in [DEPLOYMENT.md](DEPLOYMENT.md). |
 
 ---
 

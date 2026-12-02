@@ -24,6 +24,7 @@ import hashlib
 import logging
 from dataclasses import dataclass, replace
 
+from virag import metrics
 from virag.clients.http_service import OpenAIService
 from virag.clients.qdrant_store import Hit, QdrantStore
 from virag.clients.reranker_client import RerankerClient
@@ -183,15 +184,26 @@ class Rag:
             config.top_k, config.retriever_threshold, query[:120],
         )
 
-        vector = (await self.retriever.embed_texts([query]))[0]
-        hits = await self.store.query(vector, top_k=config.top_k, score_threshold=config.retriever_threshold)
+        with metrics.RAG_STAGE_SECONDS.labels("embed").time():
+            vector = (await self.retriever.embed_texts([query]))[0]
+
+        with metrics.RAG_STAGE_SECONDS.labels("search").time():
+            hits = await self.store.query(vector, top_k=config.top_k, score_threshold=config.retriever_threshold)
 
         log.info("rag retrieved: %d hits", len(hits))
 
-        tiles = await self._fetch_tiles(hits)
+        with metrics.RAG_STAGE_SECONDS.labels("tiles").time():
+            tiles = await self._fetch_tiles(hits)
 
         if self.reranker is not None:
-            tiles = await self._rerank(query, tiles, config)
+            candidates = len(tiles)
+
+            with metrics.RAG_STAGE_SECONDS.labels("rerank").time():
+                tiles = await self._rerank(query, tiles, config)
+
+            metrics.RAG_TILES.labels("dropped").inc(candidates - len(tiles))
+
+        metrics.RAG_TILES.labels("injected").inc(len(tiles))
 
         if tiles:
             self.inject(messages, [tile.image_b64 for tile in tiles], config.framing_text)
@@ -200,7 +212,8 @@ class Rag:
             log.info("rag injected: 0 tiles")
 
         if config.include_sources:
-            names = await self._doc_names({tile.hit.point.doc_id for tile in tiles})
+            with metrics.RAG_STAGE_SECONDS.labels("names").time():
+                names = await self._doc_names({tile.hit.point.doc_id for tile in tiles})
 
             return [tile.source(names[tile.hit.point.doc_id]) for tile in tiles]
 
@@ -285,6 +298,7 @@ class Rag:
             if self.tiler.unavailable(e):
                 raise not_ready(f"The tiler is not ready: {e.message}", **(e.details or {})) from e
 
+            metrics.RAG_TILES.labels("refused").inc()
             log.warning("skipping tile (doc_id=%s tile_num=%s): %s", doc_id, tile_num, e.message)
 
             return None
@@ -293,11 +307,13 @@ class Rag:
         # point without a hash cannot be checked, so it is not trusted either.
         expected_hash = hit.point.image_hash
         if expected_hash is None:
+            metrics.RAG_TILES.labels("unverified").inc()
             log.warning("integrity: tile (doc_id=%s tile_num=%s) has no image_hash in qdrant; skipping", doc_id, tile_num)
 
             return None
 
         if hashlib.sha256(data).hexdigest() != expected_hash:
+            metrics.RAG_TILES.labels("mismatch").inc()
             log.warning(
                 "integrity: tile (doc_id=%s tile_num=%s) hash mismatch (qdrant=%s); skipping",
                 doc_id, tile_num, expected_hash,
@@ -320,7 +336,10 @@ class Rag:
 
         except ApiError as e:
             # A refusal is a contract mismatch to fix; an outage is just waited out.
-            level = logging.ERROR if self.reranker.rejected(e) else logging.WARNING  # type: ignore[union-attr]
+            refused = self.reranker.rejected(e)  # type: ignore[union-attr]
+            level = logging.ERROR if refused else logging.WARNING
+
+            metrics.RAG_RERANK_FALLBACKS.labels("refusal" if refused else "outage").inc()
             log.log(level, "rag rerank failed, using the retriever's order: %s | details=%s", e.message, e.details)
 
             return tiles[:config.top_n]

@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 
 from python_multipart.multipart import MultipartParser, parse_options_header
 
+from virag import metrics
 from virag.errors import not_ready
 
 
@@ -75,16 +76,21 @@ def unavailable_as_503(
 ):
     """Decorator for async calls to a backend: `errors` (only those `when` accepts) mean
     the `service` is unreachable right now and are raised as ApiError(503), with
-    `details(e)` or the error's repr."""
+    `details(e)` or the error's repr. Every call is timed for the metrics."""
     def decorator(method):
+        backend, op = service.lower(), method.__name__
+
         @functools.wraps(method)
         async def wrapper(*args, **kwargs):
             try:
-                return await method(*args, **kwargs)
+                with metrics.BACKEND_SECONDS.labels(backend, op).time():
+                    return await method(*args, **kwargs)
 
             except errors as e:
                 if when is not None and not when(e):
                     raise
+
+                metrics.BACKEND_UNAVAILABLE.labels(backend, op).inc()
 
                 raise not_ready(
                     f"{service} is unavailable during {method.__name__}",

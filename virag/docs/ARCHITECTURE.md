@@ -23,7 +23,7 @@ opts into retrieval per request.
 
 Routers are mounted in `include_routers` (`main.py`), each with the key it needs (§5):
 
-1. `ops` — `/health`, `/ready` (open).
+1. `ops` — `/health`, `/ready`, `/metrics` (open).
 2. `enroll` — `POST /enroll` (admin key).
 3. `revision` — `/revision`, `/revision/rollback` (admin key).
 4. `chat_completions` — `POST /v1/chat/completions`, the RAG entry point (user key).
@@ -452,6 +452,8 @@ virag/
   revision.py        # RevisionManager: background revision / rollback job — the build, the alias move, journal sync
   rag.py             # Rag: the tiles a question is answered from — RagConfig (the `rag` field), retrieval, integrity check, rerank, injection, sources
   errors.py          # ApiError, its factories by status (conflict, unprocessable, not_ready, …) + the uniform {"error": {...}} envelope
+  metrics.py         # the Prometheus metrics virag exposes at /metrics
+  middleware.py      # RequestMetrics: every request counted and timed by its declared route
   responses.py       # OrjsonResponse, the app-wide default response class
   utils.py           # non-domain helpers (gather, cancel, every, chunked, unavailable_as_503, MultipartFields)
   api/
@@ -460,7 +462,7 @@ virag/
     revision.py          # /revision (start, status) and /revision/rollback
     models.py            # /v1/models: the VLM's entry for VLM_MODEL_NAME
     auth.py              # VIRAG_API_KEY / VIRAG_ADMIN_API_KEY router dependencies
-    ops.py               # /health, /ready
+    ops.py               # /health, /ready, /metrics
   clients/
     retriever_client.py  reranker_client.py  qdrant_store.py  valkey_store.py  tiler_client.py  vlm_client.py
 ```

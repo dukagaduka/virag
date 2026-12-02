@@ -1,0 +1,109 @@
+"""Prometheus metrics (exposed at /metrics).
+
+Labels are routes, stages and backend names — a closed set each; never a doc_id, a
+model, a key or anything a request carries. The process's own memory, CPU and file
+descriptors come with the client's default collectors.
+"""
+
+from __future__ import annotations
+
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+
+
+# From a Valkey command to a long VLM answer.
+SECONDS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
+
+# --- requests virag answers ---
+REQUESTS = Counter("virag_requests_total", "Requests answered", ["route", "status"])
+REQUEST_SECONDS = Histogram(
+    "virag_request_seconds", "Wall time of a request, to the end of its response", ["route"], buckets=SECONDS,
+)
+INFLIGHT = Gauge("virag_inflight_requests", "Requests in flight", ["route"])
+
+# --- chat with RAG ---
+RAG_STAGE_SECONDS = Histogram(
+    "virag_rag_stage_seconds",
+    "Wall time of one RAG stage: embed, search, tiles, rerank, names",
+    ["stage"],
+    buckets=SECONDS,
+)
+RAG_TILES = Counter(
+    "virag_rag_tiles_total",
+    "Tiles RAG queries found, by what became of them: injected | refused (by the tiler) | "
+    "unverified (no hash to check) | mismatch (hash differs) | dropped (by the reranker)",
+    ["outcome"],
+)
+RAG_RERANK_FALLBACKS = Counter(
+    "virag_rag_rerank_fallbacks_total",
+    "Queries answered with the retriever's order because the reranker failed: outage | refusal",
+    ["reason"],
+)
+VLM_FIRST_CHUNK_SECONDS = Histogram(
+    "virag_vlm_first_chunk_seconds", "Streamed chat: from the call to the VLM to its first chunk", buckets=SECONDS,
+)
+
+# --- upstreams over HTTP: tiler, retriever, reranker, vlm ---
+UPSTREAM_REQUESTS = Counter(
+    "virag_upstream_requests_total",
+    "Calls to an upstream by how they ended: ok | client_error (4xx) | server_error (5xx) | "
+    "timeout | unreachable | aborted (given up from this side: the caller left, or the body "
+    "being relayed ended in an error)",
+    ["upstream", "outcome"],
+)
+UPSTREAM_SECONDS = Histogram(
+    "virag_upstream_seconds",
+    "Wall time of one upstream call, replays included (a streamed answer: up to its headers)",
+    ["upstream"],
+    buckets=SECONDS,
+)
+UPSTREAM_RETRIES = Counter("virag_upstream_retries_total", "Replays of a call after a transient failure", ["upstream"])
+UPSTREAM_INFLIGHT = Gauge("virag_upstream_inflight", "Calls to an upstream in flight", ["upstream"])
+UPSTREAM_WAITING = Gauge("virag_upstream_waiting", "Calls waiting for a concurrency slot of an upstream", ["upstream"])
+UPSTREAM_WAIT_SECONDS = Histogram(
+    "virag_upstream_wait_seconds", "Time a call waited for a concurrency slot of an upstream", ["upstream"], buckets=SECONDS,
+)
+
+# --- Qdrant and Valkey ---
+BACKEND_SECONDS = Histogram("virag_backend_seconds", "Wall time of one Qdrant / Valkey operation", ["backend", "op"], buckets=SECONDS)
+BACKEND_UNAVAILABLE = Counter(
+    "virag_backend_unavailable_total", "Qdrant / Valkey operations that found the backend unavailable", ["backend", "op"],
+)
+LEASE_RENEW_FAILURES = Counter("virag_lease_renew_failures_total", "Heartbeats that could not renew this process's lease")
+
+# --- enroll ---
+ENROLLS = Counter(
+    "virag_enrolls_total",
+    "Enrolls by how they ended: enrolled | refused (the caller's document or request) | "
+    "in_progress (held by another enroll) | failed",
+    ["result"],
+)
+ENROLL_POINTS = Counter("virag_enroll_points_total", "Points written by enrolls")
+ENROLL_SECONDS = Histogram("virag_enroll_seconds", "Wall time of one enroll", buckets=SECONDS)
+
+# --- reconcile ---
+RECONCILE_LEADER = Gauge("virag_reconcile_leader", "1 while this process leads reconcile")
+RECONCILE_SECONDS = Histogram("virag_reconcile_seconds", "Wall time of a reconcile pass this process led", buckets=SECONDS)
+RECONCILE_DOCS = Counter(
+    "virag_reconcile_docs_total",
+    "Documents a reconcile pass acted on: dangling | quarantined (points deleted) | "
+    "healed (enrolled again) | dropped (left for a re-enroll) | failed",
+    ["action"],
+)
+
+# --- revision ---
+REVISION_RUNNING = Gauge("virag_revision_running", "1 while this process runs a revision / rollback job", ["kind"])
+REVISION_JOBS = Counter(
+    "virag_revision_jobs_total",
+    "Jobs this process ran, by the state they ended in: succeeded | degraded | failed | interrupted",
+    ["kind", "state"],
+)
+REVISION_DOCS = Counter(
+    "virag_revision_docs_total",
+    "Documents of this process's jobs: reembedded | reembed_failed | skipped | synced | sync_failed",
+    ["result"],
+)
+
+
+def render_latest() -> tuple[bytes, str]:
+    """The current exposition and its content type."""
+    return generate_latest(), CONTENT_TYPE_LATEST

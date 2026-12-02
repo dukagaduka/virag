@@ -10,20 +10,25 @@ from __future__ import annotations
 import asyncio
 import random
 import socket
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection
-from contextlib import asynccontextmanager, nullcontext
-from typing import Any, Callable
+from contextlib import asynccontextmanager
+from typing import Any, Callable, ClassVar
 
 import httpx2
 import orjson
 
+from virag import metrics
 from virag.errors import ApiError, not_found, not_ready, unprocessable
 from virag.settings import HttpSettings, UpstreamSettings
 
 
 class HttpService(ABC):
     """An upstream reached over one pooled, keep-alive HTTP client."""
+
+    # What the upstream is called in the metrics.
+    name: ClassVar[str] = "upstream"
 
     # Upstream replies that signal a transient overload/outage worth replaying.
     RETRY_STATUSES = frozenset({429, 502, 503, 504})
@@ -117,10 +122,30 @@ class HttpService(ABC):
         await self.http.aclose()
 
 
-    def _guard(self):
+    @asynccontextmanager
+    async def _guard(self):
         """Hold one concurrency slot when a ceiling is configured; a no-op otherwise.
         The slot is shared by every caller of this client, retries included."""
-        return self._semaphore if self._semaphore is not None else nullcontext()
+        if self._semaphore is None:
+            yield
+
+            return
+
+        metrics.UPSTREAM_WAITING.labels(self.name).inc()
+        started = time.monotonic()
+
+        try:
+            await self._semaphore.acquire()
+
+        finally:
+            metrics.UPSTREAM_WAITING.labels(self.name).dec()
+            metrics.UPSTREAM_WAIT_SECONDS.labels(self.name).observe(time.monotonic() - started)
+
+        try:
+            yield
+
+        finally:
+            self._semaphore.release()
 
 
     async def send(
@@ -152,32 +177,54 @@ class HttpService(ABC):
 
         retryable = self.RETRY_ERRORS + (httpx2.ReadTimeout,) if retry_read_timeouts else self.RETRY_ERRORS
 
-        while True:
-            last = attempt >= attempts - 1
+        outcome = "aborted"                                     # left as it is when this side gives the call up
+        started = time.monotonic()
+        metrics.UPSTREAM_INFLIGHT.labels(self.name).inc()
 
-            try:
-                # Rebuilt on every attempt: a multipart body cannot be replayed.
-                request = self.http.build_request(method, url, **kwargs)
-                response = await self.http.send(request, stream=stream)
+        try:
+            while True:
+                last = attempt >= attempts - 1
 
-            except retryable:
-                if last:
-                    raise
+                try:
+                    # Rebuilt on every attempt: a multipart body cannot be replayed.
+                    request = self.http.build_request(method, url, **kwargs)
+                    response = await self.http.send(request, stream=stream)
 
-                await asyncio.sleep(self._backoff(attempt))
+                except retryable:
+                    if last:
+                        raise
+
+                    metrics.UPSTREAM_RETRIES.labels(self.name).inc()
+                    await asyncio.sleep(self._backoff(attempt))
+
+                    attempt += 1
+                    continue
+
+                if last or response.status_code not in self.RETRY_STATUSES:
+                    outcome = self._outcome(response)
+
+                    return response
+
+                delay = self._retry_after(response) or self._backoff(attempt)
+
+                metrics.UPSTREAM_RETRIES.labels(self.name).inc()
+                await response.aclose()
+                await asyncio.sleep(delay)
 
                 attempt += 1
-                continue
 
-            if last or response.status_code not in self.RETRY_STATUSES:
-                return response
+        except httpx2.TimeoutException:
+            outcome = "timeout"
+            raise
 
-            delay = self._retry_after(response) or self._backoff(attempt)
+        except httpx2.RequestError:
+            outcome = "unreachable"
+            raise
 
-            await response.aclose()
-            await asyncio.sleep(delay)
-
-            attempt += 1
+        finally:
+            metrics.UPSTREAM_INFLIGHT.labels(self.name).dec()
+            metrics.UPSTREAM_SECONDS.labels(self.name).observe(time.monotonic() - started)
+            metrics.UPSTREAM_REQUESTS.labels(self.name, outcome).inc()
 
 
     async def _request(
@@ -264,6 +311,15 @@ class HttpService(ABC):
                 f"Cannot decode {response.url} response or unexpected response structure during {action}",
                 base_message=str(e),
             ) from e
+
+
+    @staticmethod
+    def _outcome(response: httpx2.Response) -> str:
+        """How a call that got an answer ended, for the metrics."""
+        if response.status_code >= 500:
+            return "server_error"
+
+        return "client_error" if response.status_code >= 400 else "ok"
 
 
     @staticmethod

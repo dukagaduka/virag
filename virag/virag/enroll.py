@@ -40,14 +40,16 @@ import asyncio
 import base64
 import hashlib
 import logging
+import time
 from collections.abc import Callable
 from contextlib import aclosing
 from typing import AsyncIterator
 
+from virag import metrics
 from virag.clients.qdrant_store import QdrantStore, TilePoint
 from virag.clients.retriever_client import RetrieverClient
 from virag.clients.tiler_client import Begin, Committed, Event, Tile, TilerClient, TilerDoc
-from virag.coordination import Coordinator
+from virag.coordination import Coordinator, EnrollInProgress
 from virag.errors import ApiError, bad_gateway
 from virag.settings import EnrollSettings
 from virag.utils import chunked, gather
@@ -100,6 +102,62 @@ class Enroller:
         stream with, EnrollInProgress when another enroll holds it, and whatever broke
         the write — after rolling it back.
         """
+        started = time.monotonic()
+        result = "failed"
+
+        try:
+            summary = await self._enroll(events, metadata)
+            result = "enrolled"
+            metrics.ENROLL_POINTS.inc(summary["enrolled"])
+
+            return summary
+
+        except EnrollInProgress:
+            result = "in_progress"
+            raise
+
+        except ApiError as e:
+            if e.status_code < 500:
+                result = "refused"
+
+            raise
+
+        finally:
+            metrics.ENROLLS.labels(result).inc()
+            metrics.ENROLL_SECONDS.observe(time.monotonic() - started)
+
+    async def enroll_stored(self, doc_id: str) -> dict:
+        """Enroll a document the tiler holds again, from its stored tiles."""
+        return await self.enroll(self.tiler.doc_stream(doc_id))
+
+
+    async def drop(self, doc_id: str) -> None:
+        """Drop a document's points — held like an enroll, so never under one
+        (EnrollInProgress)."""
+        async with self.coordinator.enrolling(doc_id) as collection:
+            await self.store.delete_by_doc(doc_id, collection=collection)
+
+
+    async def reembed(self, docs: list[TilerDoc], collection: str) -> set[str]:
+        """Re-embed complete tiler docs into `collection`, a build nobody else writes;
+        docs that fail are retried once in per-document batches, so a doc that merely
+        shared a batch with a broken one recovers. Returns the doc_ids that still failed."""
+        failed = await self._reembed_pass(docs, collection)
+
+        if not failed:
+            return failed
+
+        log.warning("reembed: retrying %d failed doc(s)", len(failed))
+
+        return await self._reembed_pass([doc for doc in docs if doc.doc_id in failed], collection, per_doc=True)
+
+
+    # ------------------------------------------------------------------ #
+    # one document's stream
+    # ------------------------------------------------------------------ #
+    async def _enroll(self, events: AsyncIterator[Event], metadata: Callable[[], dict | None] | None) -> dict:
+        """The enroll itself: take the document, mark it pending, write its points,
+        promote it."""
         # Closed with the enroll: a stream it gives up on ends in the tiler at once.
         async with aclosing(events):
             begin = await self._begin(events)
@@ -140,35 +198,6 @@ class Enroller:
         }
 
 
-    async def enroll_stored(self, doc_id: str) -> dict:
-        """Enroll a document the tiler holds again, from its stored tiles."""
-        return await self.enroll(self.tiler.doc_stream(doc_id))
-
-
-    async def drop(self, doc_id: str) -> None:
-        """Drop a document's points — held like an enroll, so never under one
-        (EnrollInProgress)."""
-        async with self.coordinator.enrolling(doc_id) as collection:
-            await self.store.delete_by_doc(doc_id, collection=collection)
-
-
-    async def reembed(self, docs: list[TilerDoc], collection: str) -> set[str]:
-        """Re-embed complete tiler docs into `collection`, a build nobody else writes;
-        docs that fail are retried once in per-document batches, so a doc that merely
-        shared a batch with a broken one recovers. Returns the doc_ids that still failed."""
-        failed = await self._reembed_pass(docs, collection)
-
-        if not failed:
-            return failed
-
-        log.warning("reembed: retrying %d failed doc(s)", len(failed))
-
-        return await self._reembed_pass([doc for doc in docs if doc.doc_id in failed], collection, per_doc=True)
-
-
-    # ------------------------------------------------------------------ #
-    # one document's stream
-    # ------------------------------------------------------------------ #
     async def _begin(self, events: AsyncIterator[Event]) -> Begin:
         """The stream's first event, which names the document."""
         try:

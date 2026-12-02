@@ -180,8 +180,26 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   `HEALTHCHECK` and the right liveness probe.
 - **`GET /ready`** — readiness; `503` with a `missing` list until every backend client
   is wired, then `200`. The right signal for a readiness probe / load-balancer gate.
-- **Logs** — structured lines to stdout at `LOG_LEVEL` (default `INFO`). virag has no
-  metrics endpoint; operational visibility is the log stream. Notable lines: the
+- **`GET /metrics`** — Prometheus metrics, open like the probes (no key; it tells
+  rates and timings, never a document or a key). One exposition per process: scrape
+  every replica. What is there:
+
+  | Metric | What it tells |
+  |---|---|
+  | `virag_requests_total{route,status}`, `virag_request_seconds{route}`, `virag_inflight_requests{route}` | Requests by declared route (a path that is no route is `unmatched`), timed to the end of the response — a stream to its last chunk. |
+  | `virag_rag_stage_seconds{stage}` | A RAG query by stage: `embed`, `search`, `tiles`, `rerank`, `names`. |
+  | `virag_rag_tiles_total{outcome}` | Tiles found for queries: `injected`, `refused` (by the tiler), `unverified` (no hash), `mismatch` (hash differs), `dropped` (by the reranker). |
+  | `virag_rag_rerank_fallbacks_total{reason}` | Queries answered in the retriever's order: `outage` or `refusal` of the reranker. |
+  | `virag_vlm_first_chunk_seconds` | Streamed chat: from the call to the VLM to its first chunk. |
+  | `virag_upstream_requests_total{upstream,outcome}`, `virag_upstream_seconds{upstream}`, `virag_upstream_retries_total{upstream}`, `virag_upstream_inflight{upstream}` | Calls to `tiler`, `retriever`, `reranker`, `vlm`: `ok`, `client_error`, `server_error`, `timeout`, `unreachable`, `aborted` (given up from virag's side: the caller left, or the body being relayed ended in an error). |
+  | `virag_upstream_waiting{upstream}`, `virag_upstream_wait_seconds{upstream}` | Calls queued for a concurrency slot (`*_MAX_CONCURRENCY`) and how long they waited. |
+  | `virag_backend_seconds{backend,op}`, `virag_backend_unavailable_total{backend,op}` | Qdrant and Valkey operations. |
+  | `virag_lease_renew_failures_total` | Heartbeats that could not renew the process's lease. |
+  | `virag_enrolls_total{result}`, `virag_enroll_points_total`, `virag_enroll_seconds` | Enrolls: `enrolled`, `refused`, `in_progress`, `failed`. |
+  | `virag_reconcile_leader`, `virag_reconcile_seconds`, `virag_reconcile_docs_total{action}` | Reconcile: who leads, how long a pass takes, `dangling` / `quarantined` / `healed` / `dropped` / `failed` docs. |
+  | `virag_revision_running{kind}`, `virag_revision_jobs_total{kind,state}`, `virag_revision_docs_total{result}` | Revision and rollback jobs of this process. |
+  | `process_*`, `python_gc_*` | Memory, CPU and file descriptors of the process. |
+- **Logs** — structured lines to stdout at `LOG_LEVEL` (default `INFO`). Notable lines: the
   `ready: …` summary at startup (all backends + `render_version`), `lease: <token>
   (<host>/<pid>)` naming the process in Valkey, `<key>: taken over from dead process` when a
   revision job, the reconcile lead or a document being enrolled moves, `lease: … expired` (critical) when a process

@@ -28,7 +28,7 @@ from virag.clients.tiler_client import Tile as TileEvent
 from virag.coordination import Coordinator
 from virag.enroll import Enroller
 from virag.errors import ApiError, install_error_handlers
-from virag.main import include_routers
+from virag.main import include_routers, install_middleware
 from virag.rag import Rag
 from virag.settings import (
     RetrieverSettings,
@@ -516,6 +516,7 @@ def build_app(*, settings=None, store=None, coordinator=None, retriever=None, re
     without a coordinator gets one of its own; no reranker means it is off."""
     app = FastAPI()
     install_error_handlers(app)
+    install_middleware(app)
     include_routers(app)
 
     settings = app.state.settings = settings if settings is not None else make_settings()

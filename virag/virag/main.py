@@ -18,6 +18,7 @@ from virag.clients.vlm_client import VLMClient
 from virag.binding import enforce_binding
 from virag.coordination import Coordinator
 from virag.enroll import Enroller
+from virag.middleware import RequestMetrics
 from virag.rag import Rag
 from virag.reconcile import Reconciler
 from virag.revision import RevisionManager
@@ -220,13 +221,20 @@ def create_app() -> FastAPI:
         default_response_class=OrjsonResponse,
     )
     install_error_handlers(app)
+    install_middleware(app)
     include_routers(app)
 
     return app
 
 
+def install_middleware(app: FastAPI) -> None:
+    """What wraps every request: its metrics."""
+    app.add_middleware(RequestMetrics)
+
+
 def include_routers(app: FastAPI) -> None:
-    """Mount every router with its key; /health and /ready stay open for orchestrators."""
+    """Mount every router with its key; /health, /ready and /metrics stay open for
+    orchestrators and Prometheus."""
     admin = [Depends(require_admin_key)]
     user = [Depends(require_api_key)]
 

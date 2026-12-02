@@ -18,6 +18,8 @@ class VLMClient(OpenAIService):
     or remote VLM from simultaneous multimodal requests; a slot is held for the whole
     call, including the entire streaming lifetime."""
 
+    name = "vlm"
+
     @property
     def route(self) -> str:
         return f"{self.base_url}/chat/completions"

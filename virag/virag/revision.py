@@ -49,6 +49,7 @@ import asyncio
 import logging
 import time
 
+from virag import metrics
 from virag.clients.qdrant_store import QdrantStore
 from virag.clients.tiler_client import TilerClient
 from virag.coordination import Coordinator, EnrollInProgress
@@ -270,6 +271,8 @@ class RevisionManager:
         stopped past its alias move is not failed: its status stays `running`, the job
         is released, and `resume_orphaned` finishes it — here or in another process."""
         self._alias_moved = False
+        kind = self.status["kind"]
+        metrics.REVISION_RUNNING.labels(kind).set(1)
 
         try:
             await job
@@ -289,6 +292,11 @@ class RevisionManager:
                 self._finish("failed", error=repr(e))
 
         finally:
+            # One left `running` was stopped past its alias move: another run finishes it.
+            state = self.status["state"]
+            metrics.REVISION_RUNNING.labels(kind).set(0)
+            metrics.REVISION_JOBS.labels(kind, "interrupted" if state == "running" else state).inc()
+
             try:
                 await self.coordinator.set_status(self.status)
                 await self.coordinator.release_revision()
@@ -330,6 +338,10 @@ class RevisionManager:
             failed = await self.enroller.reembed(complete, target)
 
             self.status["reembedded"] = len(complete) - len(failed)
+
+            metrics.REVISION_DOCS.labels("skipped").inc(len(docs) - len(complete))
+            metrics.REVISION_DOCS.labels("reembedded").inc(len(complete) - len(failed))
+            metrics.REVISION_DOCS.labels("reembed_failed").inc(len(failed))
 
             if failed:
                 # A swap would silently drop these docs from search; keep the old one serving.
@@ -455,6 +467,9 @@ class RevisionManager:
     def _conclude(self, wanted: set[str], sync_failed: set[str]) -> None:
         """Close a job whose alias has moved by the outcome of its sync."""
         self.status["synced"] = len(wanted) - len(sync_failed)
+
+        metrics.REVISION_DOCS.labels("synced").inc(len(wanted) - len(sync_failed))
+        metrics.REVISION_DOCS.labels("sync_failed").inc(len(sync_failed))
         log.info("%s: done, %d doc(s) synced after the alias move", self.status["kind"], self.status["synced"])
 
         if sync_failed:

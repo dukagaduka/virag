@@ -23,6 +23,8 @@ class RerankerClient(OpenAIService):
     route lives under `/v1` alone.
     """
 
+    name = "reranker"
+
     def __init__(
         self,
         base_url: str,

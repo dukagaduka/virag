@@ -5,6 +5,7 @@ user message, and the answer may carry their `sources`."""
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import AsyncExitStack
 
 import httpx2
@@ -12,6 +13,7 @@ import orjson
 from fastapi import APIRouter, Request
 from fastapi.responses import Response, StreamingResponse
 
+from virag import metrics
 from virag.errors import unprocessable
 from virag.responses import OrjsonResponse
 
@@ -68,6 +70,7 @@ async def _complete_response(vlm, body: dict, sources: list[dict] | None) -> Res
 
 async def _stream_response(vlm, body: dict, sources: list[dict] | None) -> Response:
     stack = AsyncExitStack()
+    started = time.monotonic()
     response = await stack.enter_async_context(vlm.stream(body))
 
     media_type = response.headers.get("content-type", "text/event-stream")
@@ -79,8 +82,14 @@ async def _stream_response(vlm, body: dict, sources: list[dict] | None) -> Respo
         return Response(content=content, status_code=response.status_code, media_type=media_type)
 
     async def generate():
+        first = True
+
         try:
             async for chunk in _relay(response, sources):
+                if first:
+                    metrics.VLM_FIRST_CHUNK_SECONDS.observe(time.monotonic() - started)
+                    first = False
+
                 yield chunk
 
         except httpx2.RequestError as e:

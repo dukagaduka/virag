@@ -27,6 +27,8 @@ class RetrieverClient(OpenAIService):
     all three, so a large ingest never queues a user's query behind it.
     """
 
+    name = "retriever"
+
     # Replies meaning the upstream rejected the *content* of a request (bad item, body
     # too large, unsupported batch shape) rather than failing transiently. Only these
     # split a batch into single-item requests; transient failures are retried as-is by

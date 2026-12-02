@@ -112,6 +112,8 @@ Event = Begin | Tile | Committed
 
 class TilerClient(HttpService):
 
+    name = "tiler"
+
     # The enroll marker in a document's metadata: 0 while its enroll is pending, the
     # time it finished afterwards.
     ENROLLED_AT = "virag_enrolled_at"

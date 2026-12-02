@@ -20,7 +20,10 @@ Both are sent as `Authorization: Bearer <key>` and compared in constant time; Sw
 
 - A missing or wrong key answers `401 UNAUTHORIZED` (`WWW-Authenticate: Bearer`); the
   user key on an admin route answers `403 FORBIDDEN`.
-- `GET /health` and `GET /ready` stay open for orchestrators and balancers.
+- `GET /health`, `GET /ready` and `GET /metrics` stay open for orchestrators, balancers
+  and Prometheus. The metrics carry rates and timings by route, stage and backend — no
+  document, model or key — but they do tell how busy the service is: keep the port off
+  untrusted networks, or scrape through one that is.
 - **An empty key leaves its routes open**, logged as a `WARNING` at every start.
   Acceptable only where nobody untrusted reaches the port.
 - virag has no other routes: the old `/qdrant`, `/tiler`, `/retriever` and `/v1/*`
