@@ -71,6 +71,10 @@ class RagConfig:
             raise unprocessable("`rag` must be an object or a boolean")
 
         top_k = cls._positive_int(raw, "top_k", retriever.top_k)
+
+        # Every candidate is a tile rendered by the tiler and, with a reranker, scored.
+        if top_k > retriever.max_top_k:
+            raise unprocessable(f"`rag.top_k` ({top_k}) must not exceed {retriever.max_top_k} (RETRIEVER_MAX_TOP_K)")
         retriever_threshold = cls._number_or_null(raw, "retriever_threshold", retriever.threshold)
         top_n = cls._positive_int(raw, "top_n", reranker.top_n)
         reranker_threshold = cls._number_or_null(raw, "reranker_threshold", reranker.threshold)

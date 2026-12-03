@@ -10,7 +10,7 @@ from virag.settings import RagSettings, RerankerSettings, RetrieverSettings
 
 
 RAG = RagSettings(framing_text="DEFAULT FRAME")
-RETRIEVER = RetrieverSettings(top_k=5, threshold=0.1)
+RETRIEVER = RetrieverSettings(top_k=5, threshold=0.1, max_top_k=20)
 RERANKER = RerankerSettings(base_url="http://reranker", top_n=3, threshold=0.2)
 NO_RERANKER = RerankerSettings(base_url=None, top_n=3, threshold=0.2)
 
@@ -91,6 +91,20 @@ def test_invalid_raises_422(raw):
     with pytest.raises(ApiError) as e:
         _config(raw)
     assert e.value.status_code == 422
+
+
+def test_top_k_may_reach_the_cap_and_not_pass_it():
+    assert _config({"top_k": 20, "top_n": 3}).top_k == 20
+
+    with pytest.raises(ApiError, match=r"`rag.top_k` \(21\) must not exceed 20 \(RETRIEVER_MAX_TOP_K\)") as e:
+        _config({"top_k": 21})
+
+    assert e.value.status_code == 422
+
+
+def test_the_cap_holds_without_a_reranker_too():
+    with pytest.raises(ApiError, match="RETRIEVER_MAX_TOP_K"):
+        _config({"top_k": 10_000}, reranker=NO_RERANKER)
 
 
 def test_include_sources_coerced_to_bool():

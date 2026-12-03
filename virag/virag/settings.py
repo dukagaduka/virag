@@ -117,7 +117,8 @@ class ValkeySettings(_Section):
 class RetrieverSettings(UpstreamSettings):
     """The retrieval embedding model behind an OpenAI-compatible `/embeddings` API, and
     what a RAG query takes from Qdrant (a request's `rag` object overrides `top_k` and
-    `threshold`)."""
+    `threshold`). Every candidate is a tile fetched from the tiler and, with a reranker,
+    scored: `max_top_k` is what one request may cost at most."""
 
     model_config = SettingsConfigDict(env_prefix="RETRIEVER_")
 
@@ -130,7 +131,16 @@ class RetrieverSettings(UpstreamSettings):
     bulk_priority: int = Field(0, ge=0)         # 0 = never send vLLM `priority`
     image_batching: Literal["auto", "on", "off"] = "auto"
     top_k: int = Field(5, ge=1)                 # candidates per RAG query
+    max_top_k: int = Field(50, ge=1)            # the most a request's `rag.top_k` may ask for
     threshold: float | None = None              # min Qdrant score of a candidate; unset = no threshold
+
+
+    @model_validator(mode="after")
+    def _top_k_within_cap(self) -> RetrieverSettings:
+        if self.top_k > self.max_top_k:
+            raise ValueError(f"`RETRIEVER_TOP_K` ({self.top_k}) must not exceed `RETRIEVER_MAX_TOP_K` ({self.max_top_k}).")
+
+        return self
 
 
 class RerankerSettings(UpstreamSettings):

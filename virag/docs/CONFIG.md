@@ -142,6 +142,7 @@ silent. The clients take no HTTP proxy from the environment.
 | `RETRIEVER_MAX_CONNECTIONS` | no | `100` | Pooled keep-alive connections to the retriever server (≥ 1). |
 | `RETRIEVER_MAX_RETRIES` | no | `3` | Retries for a transient failure (≥ 0). |
 | `RETRIEVER_TOP_K` | no | `5` | Candidate tiles a RAG query takes from Qdrant (≥ 1). Without a reranker all of them reach the VLM; with one, it picks `RERANKER_TOP_N` of them. Request override: `rag.top_k`. |
+| `RETRIEVER_MAX_TOP_K` | no | `50` | The most a request's `rag.top_k` may ask for (≥ 1; `RETRIEVER_TOP_K` must not exceed it). Every candidate is a tile the tiler renders and, with a reranker, a tile it scores: this bounds what one request can cost. A request above it is a `422`. |
 | `RETRIEVER_THRESHOLD` | no | *(none)* | Minimum Qdrant score of a candidate; empty/unset = no threshold. Must parse as a float. Passed to Qdrant as `score_threshold`, so it follows `QDRANT_DISTANCE_TYPE`: a floor for `Cosine`/`Dot`, a ceiling for `Euclid`/`Manhattan`. Request override: `rag.retriever_threshold`. |
 
 ## Reranker (optional)

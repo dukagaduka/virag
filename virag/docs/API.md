@@ -48,14 +48,15 @@ Put it at the top level of the request body. With an OpenAI SDK, pass it via
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `top_k` | positive int | `RETRIEVER_TOP_K` | Candidate tiles to take from Qdrant. Without a reranker they all reach the VLM. |
+| `top_k` | positive int, at most `RETRIEVER_MAX_TOP_K` | `RETRIEVER_TOP_K` | Candidate tiles to take from Qdrant. Without a reranker they all reach the VLM. |
 | `retriever_threshold` | number \| null | `RETRIEVER_THRESHOLD` | Minimum Qdrant score of a candidate, applied by Qdrant in the search (a floor for `Cosine`/`Dot`, a ceiling for `Euclid`/`Manhattan`); `null` = none. |
 | `top_n` | positive int | `RERANKER_TOP_N` | With a reranker: tiles it passes to the VLM, best first; at most `top_k`. |
 | `reranker_threshold` | number in `[0, 1]` \| null | `RERANKER_THRESHOLD` | With a reranker: minimum relevance of a tile; `null` = none. |
 | `framing_text` | string | `VIRAG_FRAMING_TEXT` | Text prepended to the injected tiles. |
 | `include_sources` | bool | `false` | Return the `sources` array (below). |
 
-A wrong type on any of these is a `422`, and so is a `top_n` above `top_k` while the
+A wrong type on any of these is a `422`, and so are a `top_k` above the deployment's cap
+(`RETRIEVER_MAX_TOP_K`, 50 unless set) and a `top_n` above `top_k` while the
 reranker is on (without one, `top_n` and `reranker_threshold` are checked for type and
 otherwise ignored). RAG on but no user text to build a query from is also a `422`.
 

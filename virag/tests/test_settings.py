@@ -197,6 +197,25 @@ def test_reranker_set_vars_are_tracked_while_off(monkeypatch):
     assert Settings.from_env().reranker_settings.model_fields_set == {"top_n"}
 
 
+def test_top_k_is_capped_at_50_unless_told_otherwise(monkeypatch):
+    _base_env(monkeypatch)
+
+    assert Settings.from_env().retriever_settings.max_top_k == 50
+
+    monkeypatch.setenv("RETRIEVER_MAX_TOP_K", "200")
+    monkeypatch.setenv("RETRIEVER_TOP_K", "120")
+
+    assert Settings.from_env().retriever_settings.top_k == 120
+
+
+def test_the_default_top_k_cannot_exceed_its_own_cap(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("RETRIEVER_TOP_K", "51")
+
+    with pytest.raises(SettingsError, match="RETRIEVER_TOP_K.*RETRIEVER_MAX_TOP_K"):
+        Settings.from_env()
+
+
 def test_reranker_top_n_cannot_exceed_top_k(monkeypatch):
     _base_env(monkeypatch)
     monkeypatch.setenv("RERANKER_BASE_URL", "http://reranker:8000")
