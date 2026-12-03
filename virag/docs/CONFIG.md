@@ -71,6 +71,24 @@ Chat answers `409 RENDER_VERSION_MISMATCH` for a tile the tiler renders by anoth
 | `VIRAG_REVISION_ON_RENDER_MISMATCH` | no | `false` | At startup, when the collection was embedded from another `render_version` than the tiler's, start `/revision` right away. `false` → log a warning and wait for `POST /revision`. |
 | `VIRAG_REVISION_DRAIN_TIMEOUT_SEC` | no | `3600` | The longest a revision / rollback waits, after its alias swap, for the enrolls still writing into the replaced collection (≥ 1). An enroll outliving it finishes in the replaced collection and needs a re-enroll. |
 
+## Overload
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `VIRAG_MAX_CONCURRENT_CHATS` | no | `64` | `/v1/chat/completions` requests one process answers at once, streams included (≥ 1). One more is answered `503 OVERLOADED` with `Retry-After: 1` at once, before its body is read. Keep it at or below `VLM_MAX_CONNECTIONS`, or the rest wait for a connection instead. |
+| `VIRAG_MAX_CONCURRENT_ENROLLS` | no | `8` | `/enroll` requests one process serves at once (≥ 1); one more is `503 OVERLOADED`. |
+
+Per process, like the other caps: N processes serve N times as many. Every other route
+is never turned away — the status of a revision, a rollback, `/v1/models`, the probes and
+the metrics answer under any load. What these two do not bound is how long a request that
+was let in takes: that is the backends' speed.
+
+At startup virag compares the open-file limit of its process with what the settings can
+make it need — the two numbers above, every `*_MAX_CONNECTIONS`, `VALKEY_MAX_CONNECTIONS`
+and a reserve of 64 (about 600 by default) — and **refuses to start** below it: a process
+out of descriptors drops connections and logs nothing. The Compose file sets the limit to
+65536 (`ulimits: nofile`).
+
 ## Coordination (Valkey)
 
 Any number of virag processes — replicas, uvicorn workers — share one Valkey for their

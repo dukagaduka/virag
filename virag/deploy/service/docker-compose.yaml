@@ -20,6 +20,12 @@ services:
     # Above uvicorn's --timeout-graceful-shutdown (20 s): the shutdown releases the
     # lease, the revision job and the reconcile lead before SIGKILL.
     stop_grace_period: 30s
+    # Sockets are files: a request being served, a connection to a backend. virag checks
+    # at startup that this covers what its settings can make it need.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
 

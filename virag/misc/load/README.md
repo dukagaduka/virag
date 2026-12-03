@@ -31,7 +31,7 @@ The report (`python load.py --help` for every knob) ends with a `verdict`:
 
 | Criterion | Met when |
 |---|---|
-| `answers` | no 5xx but a 503 that carries `Retry-After`; no dropped connection |
+| `answers` | no 5xx but a 503 that carries `Retry-After` (above the replicas' ceilings that is `503 OVERLOADED`, at once); no dropped connection |
 | `streams` | every streamed answer ends with `[DONE]`, its sources before it |
 | `refusals` | a question too long for the retriever (one in `--long-share`) is answered 4xx, never "come back later" |
 | `latency` | the p95 of the last third of the run is at most `--latency-growth` × the first third's |

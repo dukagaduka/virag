@@ -380,9 +380,26 @@ class HttpService(ABC):
         what virag sent (any other 4xx: a wrong key, model or route, a contract that
         does not fit — waiting changes nothing)."""
         if cls.transient(response.status_code):
-            return not_ready(f"Upstream {url} failed during {action}", **cls._upstream_details(response))
+            return not_ready(
+                f"Upstream {url} failed during {action}",
+                retry_after=cls._told_to_wait(response),
+                **cls._upstream_details(response),
+            )
 
         return bad_gateway(f"Upstream {url} refused {action}", **cls._upstream_details(response))
+
+
+    @staticmethod
+    def _told_to_wait(response: httpx2.Response) -> int | None:
+        """The upstream's own Retry-After in whole seconds (at most five minutes), if it
+        named one: it knows how long it will be away — the tiler during its revision, say."""
+        try:
+            seconds = float(response.headers.get("retry-after", ""))
+
+        except ValueError:
+            return None
+
+        return int(min(max(seconds, 1), 300))
 
 
     @staticmethod

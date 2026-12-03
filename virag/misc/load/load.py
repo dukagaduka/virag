@@ -555,7 +555,8 @@ class Run:
             )
             self.recorder.add(kind, started, str(answer.status_code), request_id, self.detail(answer))
 
-            if too_long and not 400 <= answer.status_code < 500:
+            # One turned away at the door (503 OVERLOADED) was never looked at: it proves nothing either way.
+            if too_long and not 400 <= answer.status_code < 500 and "OVERLOADED" not in self.detail(answer):
                 self.recorder.anomalies["long_question_not_refused_as_the_callers"] += 1
 
             if answer.status_code == 200:

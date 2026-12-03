@@ -460,7 +460,7 @@ virag/
   rag.py             # Rag: the tiles a question is answered from — RagConfig (the `rag` field), retrieval, integrity check, rerank, injection, sources
   errors.py          # ApiError, its factories by status (conflict, unprocessable, not_ready, …) + the uniform {"error": {...}} envelope
   metrics.py         # the Prometheus metrics virag exposes at /metrics
-  middleware.py      # RequestMetrics: every request counted and timed by its declared route
+  middleware.py      # RequestMetrics: every request counted and timed by its declared route; Admission: the ceiling on chats and enrolls served at once (503 OVERLOADED above it)
   request_id.py      # RequestId: the request's id — from the caller or made, in every log line, sent to the upstreams, returned with the answer
   responses.py       # OrjsonResponse, the app-wide default response class
   utils.py           # non-domain helpers (gather, cancel, every, chunked, unavailable_as_503, MultipartFields)

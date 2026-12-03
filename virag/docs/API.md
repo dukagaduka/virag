@@ -302,8 +302,13 @@ Every error uses one shape:
 | `409` | `ENROLL_IN_PROGRESS` | `/enroll` of a document another request is enrolling right now (`details.doc_id`); retry once it is done. |
 | `422` | `UNPROCESSABLE` | Bad request body/JSON, invalid `rag` field, RAG on with no query text, bad `metadata`; a question or a tile the retriever will not take (too long for the model, say) — its own words are in the message. The same request would fail the same way. |
 | `502` | `UPSTREAM_FAILURE` | A backend refuses what virag sent it (a wrong key, model or route — `details.upstream_status` is its 4xx), the VLM could not be reached, or the tiler failed a stream it had begun. Waiting does not help: it is the deployment's to fix. |
+| `503` | `OVERLOADED` | This process answers as many chats (or serves as many enrolls) at once as it may (`VIRAG_MAX_CONCURRENT_CHATS`, `VIRAG_MAX_CONCURRENT_ENROLLS`): nothing is wrong, try again in a moment (`Retry-After: 1`). |
 | `503` | `NOT_READY` | A backend is unreachable, timed out or answered 5xx / 408 / 429 (`details.upstream_status`); the tiler is not serving during a RAG chat; Valkey is unreachable during an enroll or a revision call; queried before startup finished. Worth trying again. |
 | `500` | `INTERNAL_ERROR` | Unexpected server error. |
+
+Every `503` carries `Retry-After` (seconds): 1 for `OVERLOADED`, the backend's own value
+when it named one (the tiler during its revision), 5 otherwise. A client that honours it
+and gives up after a few tries behaves well under any failure of the deployment.
 
 A document the tiler refuses before it starts on it comes back from `/enroll` with the
 tiler's own status — `400`, `403` (a blocked URL), `409` (the same bytes are being

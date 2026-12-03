@@ -19,6 +19,11 @@ REQUEST_SECONDS = Histogram(
     "virag_request_seconds", "Wall time of a request, to the end of its response", ["route"], buckets=SECONDS,
 )
 INFLIGHT = Gauge("virag_inflight_requests", "Requests in flight", ["route"])
+SHED = Counter(
+    "virag_shed_total",
+    "Requests turned away at once (503 OVERLOADED) because the process served as many of their kind as it may",
+    ["kind"],
+)
 
 # --- chat with RAG ---
 RAG_STAGE_SECONDS = Histogram(

@@ -158,6 +158,17 @@ Single-stage `Dockerfile` on `python:3.11-slim`:
 docker build -t virag:0.1.0 .
 ```
 
+## Overload
+
+A process answers at most `VIRAG_MAX_CONCURRENT_CHATS` chats and serves at most
+`VIRAG_MAX_CONCURRENT_ENROLLS` enrolls at once; one more gets `503 OVERLOADED` with
+`Retry-After: 1` within milliseconds, before its body is read. So under more traffic than
+the backends can serve, latency and memory stay where the ceilings put them and the excess
+is told to come back — instead of everything waiting in memory until the descriptors run
+out. `virag_shed_total{kind}` counts what was turned away, `virag_inflight_requests` what
+is being served: a `shed` that keeps growing means more replicas (or a faster VLM), not a
+higher ceiling. Put the ceilings where the VLM is still answering in a time you accept.
+
 ## Scaling
 
 virag is stateless — everything it shares lives in the backends: the collections in
@@ -187,6 +198,7 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   | Metric | What it tells |
   |---|---|
   | `virag_requests_total{route,status}`, `virag_request_seconds{route}`, `virag_inflight_requests{route}` | Requests by declared route (a path that is no route is `unmatched`), timed to the end of the response — a stream to its last chunk. |
+  | `virag_shed_total{kind}` | Chats and enrolls turned away at once (`503 OVERLOADED`) because the process served as many as it may. |
   | `virag_rag_stage_seconds{stage}` | A RAG query by stage: `embed`, `search`, `tiles`, `rerank`, `names`. |
   | `virag_rag_tiles_total{outcome}` | Tiles found for queries: `injected`, `refused` (by the tiler), `unverified` (no hash), `mismatch` (hash differs), `dropped` (by the reranker). |
   | `virag_rag_rerank_fallbacks_total{reason}` | Queries answered in the retriever's order: `outage` or `refusal` of the reranker. |

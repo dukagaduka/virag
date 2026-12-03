@@ -1,12 +1,13 @@
 import asyncio
 import logging
 import os
+import resource
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Depends, FastAPI
 
-from virag.settings import Settings
+from virag.settings import Settings, SettingsError
 from virag.errors import ApiError, install_error_handlers
 from virag.responses import OrjsonResponse
 from virag.clients.qdrant_store import QdrantStore
@@ -18,7 +19,7 @@ from virag.clients.vlm_client import VLMClient
 from virag.binding import enforce_binding
 from virag.coordination import Coordinator
 from virag.enroll import Enroller
-from virag.middleware import RequestMetrics
+from virag.middleware import Admission, RequestMetrics
 from virag.rag import Rag
 from virag.reconcile import Reconciler
 from virag.request_id import RequestId, RequestIdLog
@@ -97,12 +98,33 @@ def _warn_open_routes(settings: Settings) -> None:
         log.warning("VIRAG_ADMIN_API_KEY is empty: /enroll and /revision are open")
 
 
+def _require_descriptors(settings: Settings) -> None:
+    """The process may open as many files as its settings can make it need: found out
+    here, not under load — where a process out of descriptors drops connections and logs
+    nothing."""
+    limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = settings.descriptors_needed
+
+    if limit != resource.RLIM_INFINITY and limit < needed:
+        message = (
+            f"this process may open {limit} files but its settings need up to {needed} "
+            f"(the requests served at once, the pools of connections to the backends and a reserve): "
+            f"raise the limit (`ulimits: nofile` in compose) or lower VIRAG_MAX_CONCURRENT_* / *_MAX_CONNECTIONS"
+        )
+        log.critical("FATAL: %s", message)
+
+        raise SettingsError(message)
+
+    log.info("descriptors: the limit is %s, the settings need up to %d", limit, needed)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
     configure_logging()
 
     settings = Settings.from_env()
+    _require_descriptors(settings)
 
     # Every client registers its own shutdown as soon as it exists, so a failed
     # dependency check below still closes whatever was already opened (LIFO).
@@ -234,7 +256,9 @@ def create_app() -> FastAPI:
 
 
 def install_middleware(app: FastAPI) -> None:
-    """What wraps every request: its id, outermost, then its metrics."""
+    """What wraps every request: its id, outermost, then its metrics, then the ceiling
+    on how many of its kind are served at once."""
+    app.add_middleware(Admission)
     app.add_middleware(RequestMetrics)
     app.add_middleware(RequestId)
 

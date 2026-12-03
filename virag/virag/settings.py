@@ -8,7 +8,7 @@ The few irregular names are spelled out with `validation_alias`.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import Field, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -213,8 +213,22 @@ class CoordinationSettings(_Section):
     process_ttl_sec: int = Field(30, ge=3)      # a process silent this long counts as dead
 
 
+class LimitsSettings(_Section):
+    """How many requests of a kind one process serves at once. One more is answered 503
+    OVERLOADED at once instead of waiting in memory: what waits there costs memory and a
+    connection, and is answered too late to be of use."""
+    model_config = SettingsConfigDict(env_prefix="VIRAG_")
+
+    max_concurrent_chats: int = Field(64, ge=1)     # /v1/chat/completions being answered, streams included
+    max_concurrent_enrolls: int = Field(8, ge=1)    # /enroll being served
+
+
 class Settings(_Section):
     model_config = SettingsConfigDict(env_prefix="VIRAG_")
+
+    # Descriptors beyond the requests and the pools: the listening socket, logs, Qdrant's
+    # channel, clients connected and idle.
+    DESCRIPTORS_RESERVE: ClassVar[int] = 64
 
     # Bearer keys of virag's own clients; an empty key leaves its routes open.
     api_key: str = Field("", repr=False)        # /v1/*: what a client uses as its "LLM key"
@@ -232,6 +246,7 @@ class Settings(_Section):
     reconcile_settings: ReconcileSettings = Field(default_factory=ReconcileSettings)
     revision_settings: RevisionSettings = Field(default_factory=RevisionSettings)
     coordination_settings: CoordinationSettings = Field(default_factory=CoordinationSettings)
+    limits_settings: LimitsSettings = Field(default_factory=LimitsSettings)
 
     @model_validator(mode="after")
     def _reranker_within_candidates(self) -> Settings:
@@ -244,6 +259,23 @@ class Settings(_Section):
             )
 
         return self
+
+
+    @property
+    def descriptors_needed(self) -> int:
+        """Open files (sockets, mostly) a process may hold at its busiest: a connection
+        per request it serves at once, every pooled connection to its backends, a reserve."""
+        upstreams = [self.retriever_settings, self.tiler_settings, self.vlm_settings]
+        if self.reranker_settings.enabled:
+            upstreams.append(self.reranker_settings)
+
+        return (
+            self.limits_settings.max_concurrent_chats
+            + self.limits_settings.max_concurrent_enrolls
+            + sum(upstream.max_connections for upstream in upstreams)
+            + self.valkey_settings.max_connections
+            + self.DESCRIPTORS_RESERVE
+        )
 
 
     @classmethod
@@ -301,5 +333,6 @@ _SECTIONS: dict[str, type[BaseSettings]] = {
         ReconcileSettings,
         RevisionSettings,
         CoordinationSettings,
+        LimitsSettings,
     )
 }

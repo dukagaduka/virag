@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 
 from virag import metrics
+from virag.errors import overloaded
+from virag.responses import OrjsonResponse
 
 
 class RequestMetrics:
@@ -52,12 +54,13 @@ class RequestMetrics:
             metrics.REQUEST_SECONDS.labels(route).observe(time.monotonic() - started)
 
 
-    @staticmethod
-    def _route(scope) -> str:
-        """The matched route's declared path."""
+    @classmethod
+    def _route(cls, scope) -> str:
+        """The matched route's declared path; a request answered before the router saw
+        it goes by the path it asked for, if that is a route."""
         route = scope.get("route")
 
-        return getattr(route, "path", None) or "unmatched"
+        return getattr(route, "path", None) or cls._known(scope)
 
 
     @staticmethod
@@ -68,3 +71,53 @@ class RequestMetrics:
         paths = {getattr(route, "path", None) for route in getattr(app, "routes", ())}
 
         return scope["path"] if scope["path"] in paths else "unmatched"
+
+
+class Admission:
+    """Serves at most so many requests of a kind at once and turns the next one away —
+    503 OVERLOADED with Retry-After, before its body is read — instead of letting it wait.
+
+    Whatever waits inside a process holds its body, its tiles and a connection, and is
+    answered late; without a ceiling an overload fills the memory and uses up the
+    descriptors, and then nothing is answered at all. The ceilings are the settings'
+    (`VIRAG_MAX_CONCURRENT_CHATS`, `VIRAG_MAX_CONCURRENT_ENROLLS`), per process. A request
+    counts from its first byte to the last of its answer — a stream to its end — and is
+    counted out whatever ends it. Everything else is never turned away: the status of a
+    revision, a rollback, the probes and the metrics answer under any load.
+    """
+
+    # The routes with a ceiling, and the setting that holds it.
+    KINDS = {
+        "/v1/chat/completions": ("chat", "max_concurrent_chats"),
+        "/enroll": ("enroll", "max_concurrent_enrolls"),
+    }
+
+
+    def __init__(self, app):
+
+        self.app = app
+        self.serving = {kind: 0 for kind, _ in self.KINDS.values()}
+
+
+    async def __call__(self, scope, receive, send):
+        settings = getattr(scope["app"].state, "settings", None) if scope["type"] == "http" else None
+
+        if settings is None or scope["path"] not in self.KINDS:
+            return await self.app(scope, receive, send)
+
+        kind, setting = self.KINDS[scope["path"]]
+        ceiling = getattr(settings.limits_settings, setting)
+
+        if self.serving[kind] >= ceiling:
+            metrics.SHED.labels(kind).inc()
+            error = overloaded(f"This virag process serves {ceiling} {kind} requests at once and all are taken")
+
+            return await OrjsonResponse(error.body(), error.status_code, error.headers)(scope, receive, send)
+
+        self.serving[kind] += 1
+
+        try:
+            await self.app(scope, receive, send)
+
+        finally:
+            self.serving[kind] -= 1

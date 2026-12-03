@@ -28,6 +28,9 @@ class ApiError(Exception):
         503: "NOT_READY",
     }
 
+    # What a 503 tells its caller to wait before trying again, unless the error says otherwise.
+    RETRY_AFTER_SEC = 5
+
 
     def __init__(
         self,
@@ -45,6 +48,10 @@ class ApiError(Exception):
         self.message = message
         self.details = details
         self.headers = headers
+
+        # A 503 means "not now": it always says when to come back.
+        if status_code == 503 and "Retry-After" not in (headers or {}):
+            self.headers = {**(headers or {}), "Retry-After": str(self.RETRY_AFTER_SEC)}
 
 
     def body(self) -> dict[str, Any]:
@@ -86,9 +93,17 @@ def bad_gateway(message: str, code: str = "UPSTREAM_FAILURE", **details: Any) ->
     return ApiError(502, message, details or None, code)
 
 
-def not_ready(message: str, code: str = "NOT_READY", **details: Any) -> ApiError:
-    """Build a 503 error."""
-    return ApiError(503, message, details or None, code)
+def not_ready(message: str, code: str = "NOT_READY", retry_after: int | None = None, **details: Any) -> ApiError:
+    """Build a 503 error; `retry_after` (seconds) when the cause knows better than the default."""
+    headers = {"Retry-After": str(retry_after)} if retry_after is not None else None
+
+    return ApiError(503, message, details or None, code, headers=headers)
+
+
+def overloaded(message: str, retry_after: int = 1, **details: Any) -> ApiError:
+    """Build the 503 of a request turned away because this process serves as many as it may:
+    nothing is wrong behind it, so the wait is short."""
+    return not_ready(message, "OVERLOADED", retry_after, **details)
 
 
 def install_error_handlers(app: FastAPI) -> None:
