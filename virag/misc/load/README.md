@@ -41,7 +41,18 @@ The report (`python load.py --help` for every knob) ends with a `verdict`:
 Every request carries `X-Request-ID: load-<kind>-<n>`; a failure listed in the report is
 found by it in `docker compose logs virag-a virag-b tiler`.
 
-While a run goes on the stub can be told to misbehave:
+A run can make a stub upstream fail for a part of the load, and the report then shows
+what that did to each third of it (`answered_by_third`, `p95_middle_third`):
+
+```bash
+# the reranker alive and silent from the 80th second to the 160th
+docker compose run --rm -T runner --duration 240 --fault reranker:hangs=1@80-160 > report.json
+```
+
+`--fault ROLE:NAME=VALUE@FROM-TO` takes what the stub does: `down` (503), `hangs` (no
+answer while it is set), `refuses` (a status, e.g. 401), `error_rate`, `extra_ms`.
+
+By hand, while a run goes on:
 
 ```bash
 docker compose exec stub curl -s -X POST localhost:8000/_stub/faults -d '{"vlm": {"down": true}}'

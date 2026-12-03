@@ -63,7 +63,8 @@ otherwise ignored). RAG on but no user text to build a query from is also a `422
 With a reranker configured, the `top_k` candidates are scored against the query text and
 the VLM gets those at or above `reranker_threshold`, best first, at most `top_n`. A
 reranker that fails never fails the chat: that request takes the retriever's order, cut
-to `top_n`, and virag logs it (see [CONFIG.md](CONFIG.md#reranker-optional)).
+to `top_n`, and virag logs it; one that keeps failing is not called for a while, so the
+chats do not wait for it (see [CONFIG.md](CONFIG.md#reranker-optional)).
 
 A retrieved tile the tiler refuses (gone, quarantined, or hashing differently than
 enrolled) is skipped. Three failures fail the whole request instead of answering without

@@ -82,6 +82,7 @@ class FakeRetriever:
 class FakeReranker:
     """Scores the i-th image of a call with `scores[i]`; `error` makes every call fail."""
 
+    RESTING = RerankerClient.RESTING
     rejected = staticmethod(RerankerClient.rejected)
 
     def __init__(self, scores: list[float] | None = None, error: ApiError | None = None):

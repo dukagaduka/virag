@@ -175,6 +175,16 @@ is logged — a warning for an outage, an error for a refusal or an unreadable r
 contract mismatch to fix) — and that request goes on with the retriever's order, cut to
 `RERANKER_TOP_N`.
 
+A request that falls back has first waited for the reranker — up to `RERANKER_TIMEOUT_SEC`
+when it is alive and silent. So a reranker that fails 5 queries in a row by being down,
+silent or overloaded is given a rest: for 30 s the process does not call it and its
+chats take the retriever's order at once (`rag rerank skipped` in the log at `INFO`);
+then one query tries it, and it is called as before once it answers, or rests another
+30 s. Both numbers are fixed in the code (`RerankerClient.FAILURES_BEFORE_REST`,
+`REST_SEC`); each process counts for itself. The rest begins and ends with a warning in
+the log, and shows as `virag_upstream_resting{upstream="reranker"}`. A reranker that
+refuses (a 4xx, an unreadable reply) answers at once and is never given a rest.
+
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `RERANKER_BASE_URL` | no | *(none)* | Reranker server root, **without** `/v1` (e.g. `http://host.docker.internal:48005`); unset = no reranker. |

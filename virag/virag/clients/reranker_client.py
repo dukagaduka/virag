@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import logging
 
+from virag.clients.breaker import Breaker
 from virag.clients.http_service import OpenAIService
-from virag.errors import ApiError, unprocessable
+from virag.errors import ApiError, not_ready, unprocessable
 from virag.settings import HttpSettings, RerankerSettings
 from virag.utils import gather
 
@@ -21,9 +22,21 @@ class RerankerClient(OpenAIService):
     vLLM's `/v1/rerank` echoes every image back whatever `return_documents` says, so
     against vLLM `score` is the one to use. `base_url` is the server root: neither
     route lives under `/v1` alone.
+
+    A reranker that keeps failing is given a rest (`breaker`): whoever asks for scores
+    meanwhile is told so at once (503 `RERANKER_RESTING`) instead of waiting out its
+    timeout — chat does without it either way.
     """
 
     name = "reranker"
+
+    # After this many queries in a row that a reranker down, silent or overloaded failed,
+    # it is not called for `REST_SEC`; then one query tries it again.
+    FAILURES_BEFORE_REST = 5
+    REST_SEC = 30
+
+    # The code of the 503 a query gets while the reranker is being given a rest.
+    RESTING = "RERANKER_RESTING"
 
     def __init__(
         self,
@@ -40,6 +53,8 @@ class RerankerClient(OpenAIService):
 
         self.api        = api
         self.batch_size = batch_size
+
+        self.breaker = Breaker(self.name, failures=self.FAILURES_BEFORE_REST, rest_sec=self.REST_SEC, away=self.away)
 
 
     @property
@@ -80,9 +95,22 @@ class RerankerClient(OpenAIService):
         *,
         image_mime: str = "image/jpeg",
     ) -> list[float]:
-        """Relevance of each image to `query`, in input order."""
+        """Relevance of each image to `query`, in input order. A reranker being given a
+        rest is not called: 503 `RERANKER_RESTING`."""
+        if not base64_images:
+            return []
+
         batches = [base64_images[i:i + self.batch_size] for i in range(0, len(base64_images), self.batch_size)]
-        results = await gather(self._score_batch(query, batch, image_mime) for batch in batches)
+
+        try:
+            with self.breaker.call():
+                results = await gather(self._score_batch(query, batch, image_mime) for batch in batches)
+
+        except Breaker.Resting:
+            raise not_ready(
+                f"The reranker failed {self.FAILURES_BEFORE_REST} queries in a row and is not called for a while",
+                code=self.RESTING,
+            ) from None
 
         return [score for scores in results for score in scores]
 
@@ -119,6 +147,13 @@ class RerankerClient(OpenAIService):
         status = (e.details or {}).get("upstream_status")
 
         return e.status_code == 422 or (status is not None and 400 <= status < 500 and not OpenAIService.transient(status))
+
+
+    @classmethod
+    def away(cls, e: Exception) -> bool:
+        """The reranker is down, silent or overloaded — what a rest is given for; one that
+        answered, a refusal included, is there."""
+        return isinstance(e, ApiError) and not cls.rejected(e)
 
 
     @classmethod

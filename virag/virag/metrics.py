@@ -40,7 +40,8 @@ RAG_TILES = Counter(
 )
 RAG_RERANK_FALLBACKS = Counter(
     "virag_rag_rerank_fallbacks_total",
-    "Queries answered with the retriever's order because the reranker failed: outage | refusal",
+    "Queries answered with the retriever's order: the reranker failed (outage | refusal) "
+    "or was not called while being given a rest (resting)",
     ["reason"],
 )
 VLM_FIRST_CHUNK_SECONDS = Histogram(
@@ -66,6 +67,11 @@ UPSTREAM_INFLIGHT = Gauge("virag_upstream_inflight", "Calls to an upstream in fl
 UPSTREAM_WAITING = Gauge("virag_upstream_waiting", "Calls waiting for a concurrency slot of an upstream", ["upstream"])
 UPSTREAM_WAIT_SECONDS = Histogram(
     "virag_upstream_wait_seconds", "Time a call waited for a concurrency slot of an upstream", ["upstream"], buckets=SECONDS,
+)
+UPSTREAM_RESTING = Gauge(
+    "virag_upstream_resting",
+    "1 while an upstream that kept failing is given a rest and no call is made to it (the reranker)",
+    ["upstream"],
 )
 
 # --- Qdrant and Valkey ---

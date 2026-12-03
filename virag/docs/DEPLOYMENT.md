@@ -201,10 +201,11 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   | `virag_shed_total{kind}` | Chats and enrolls turned away at once (`503 OVERLOADED`) because the process served as many as it may. |
   | `virag_rag_stage_seconds{stage}` | A RAG query by stage: `embed`, `search`, `tiles`, `rerank`, `names`. |
   | `virag_rag_tiles_total{outcome}` | Tiles found for queries: `injected`, `refused` (by the tiler), `unverified` (no hash), `mismatch` (hash differs), `dropped` (by the reranker). |
-  | `virag_rag_rerank_fallbacks_total{reason}` | Queries answered in the retriever's order: `outage` or `refusal` of the reranker. |
+  | `virag_rag_rerank_fallbacks_total{reason}` | Queries answered in the retriever's order: `outage` or `refusal` of the reranker, or `resting` — it was not called, being given a rest after its failures. |
   | `virag_vlm_first_chunk_seconds` | Streamed chat: from the call to the VLM to its first chunk. |
   | `virag_upstream_requests_total{upstream,outcome}`, `virag_upstream_seconds{upstream}`, `virag_upstream_retries_total{upstream}`, `virag_upstream_inflight{upstream}` | Calls to `tiler`, `retriever`, `reranker`, `vlm`: `ok`, `client_error`, `server_error`, `timeout`, `unreachable`, `aborted` (given up from virag's side: the caller left, or the body being relayed ended in an error). |
   | `virag_upstream_waiting{upstream}`, `virag_upstream_wait_seconds{upstream}` | Calls queued for a concurrency slot (`*_MAX_CONCURRENCY`) and how long they waited. |
+  | `virag_upstream_resting{upstream}` | `1` while an upstream that kept failing is given a rest and not called — the reranker only; chats go on without it. Worth an alert when it stays `1`. |
   | `virag_backend_seconds{backend,op}`, `virag_backend_unavailable_total{backend,op}` | Qdrant and Valkey operations. |
   | `virag_lease_renew_failures_total` | Heartbeats that could not renew the process's lease. |
   | `virag_enrolls_total{result}`, `virag_enroll_points_total`, `virag_enroll_seconds` | Enrolls: `enrolled`, `refused`, `in_progress`, `failed`. |
@@ -224,7 +225,9 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   stops itself, `reranker: off` (warning) when none is configured, per-request `rag
   query` / `rag retrieved` / `rag reranked` / `rag injected` counts, `rag rerank failed`
   (a warning for an outage, an error for a refusal) when a chat fell back to the
-  retriever's order, `integrity:` warnings when a tile's
+  retriever's order, `reranker failed 5 calls in a row: it is not called for the next
+  30 s` / `reranker answers again` (warnings) around the rest a failing reranker is
+  given, `integrity:` warnings when a tile's
   hash doesn't match its Qdrant payload, and `reconcile:` lines when a pass deletes
   dangling or quarantined docs' Qdrant points, finds abandoned enrolls, or self-heals
   a doc.

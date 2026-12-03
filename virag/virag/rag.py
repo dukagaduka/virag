@@ -10,7 +10,8 @@ A chat request that carries a `rag` field is augmented before it goes to the VLM
      request.
   3. With a reranker, the tiles are scored against the query and the best `top_n` at or
      above `reranker_threshold` are kept. A failing reranker never fails the request:
-     the retriever's order, cut to `top_n`, is used instead.
+     the retriever's order, cut to `top_n`, is used instead — and one that keeps failing
+     is not even called for a while, so the request does not wait for it.
   4. The tiles are put into the last user message, after the framing text.
 
 `RagConfig` is the `rag` field of one request, validated, with what it leaves out taken
@@ -338,7 +339,8 @@ class Rag:
     async def _rerank(self, query: str, tiles: list[RetrievedTile], config: RagConfig) -> list[RetrievedTile]:
         """Score the candidate tiles against the query; keep those at or above the
         threshold, best first, at most `top_n`. A failing reranker never fails the request:
-        the retriever's order, cut to `top_n`, is used instead."""
+        the retriever's order, cut to `top_n`, is used instead — at once while the reranker
+        is being given a rest."""
         if not tiles:
             return []
 
@@ -346,6 +348,13 @@ class Rag:
             scores = await self.reranker.score(query, [tile.image_b64 for tile in tiles])  # type: ignore[union-attr]
 
         except ApiError as e:
+            # Not called at all: it is being given a rest after its failures, which were logged.
+            if e.code == self.reranker.RESTING:  # type: ignore[union-attr]
+                metrics.RAG_RERANK_FALLBACKS.labels("resting").inc()
+                log.info("rag rerank skipped (the reranker is being given a rest), using the retriever's order")
+
+                return tiles[:config.top_n]
+
             # A refusal is a contract mismatch to fix; an outage is just waited out.
             refused = self.reranker.rejected(e)  # type: ignore[union-attr]
             level = logging.ERROR if refused else logging.WARNING

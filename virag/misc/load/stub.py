@@ -7,7 +7,7 @@ fit — so a load run measures virag, not a model. The answers are deterministic
 vector and a score are derived from the content, a completion is a fixed line.
 
 Each role holds `<ROLE>_CAPACITY` requests at once; the rest wait, as requests to a busy
-vLLM do. `POST /_stub/faults` makes a role fail or slow down while a run goes on;
+vLLM do. `POST /_stub/faults` makes a role fail, hang or slow down while a run goes on;
 `GET /_stub/stats` says what each role served and how many it held at its peak.
 
     retriever  /v1/embeddings         EMBED_CAPACITY, EMBED_ITEM_MS per text or image;
@@ -50,6 +50,7 @@ class Role:
     peak: int = 0
 
     down: bool = False                  # every request answers 503
+    hangs: bool = False                 # every request waits, unanswered, for as long as this is set
     refuses: int = 0                    # every request answers this status (401, 404 …)
     error_rate: float = 0.0             # this share of requests answers 500
     extra_ms: float = 0.0               # added to every request
@@ -65,6 +66,10 @@ class Role:
             self.failed += 1
 
             return _error(self.refuses or 503, "the stub refuses" if self.refuses else "the stub is down")
+
+        # Alive and silent: whoever asked sits out its own read timeout.
+        while self.hangs:
+            await asyncio.sleep(0.2)
 
         async with self.slots:
             self.held += 1
@@ -211,10 +216,12 @@ async def chat(request: Request):
 @app.post("/_stub/faults")
 async def faults(request: Request):
     """`{"vlm": {"down": true}, "reranker": {"error_rate": 0.2, "extra_ms": 500}, "retriever":
-    {"refuses": 401}}`; a role left out stays as it is, `{}` for a role clears its faults."""
+    {"refuses": 401}}`, `{"reranker": {"hangs": true}}`; a role left out stays as it is, `{}`
+    for a role clears its faults."""
     for name, wanted in orjson.loads(await request.body()).items():
         role = ROLES[name]
         role.down = bool(wanted.get("down", False))
+        role.hangs = bool(wanted.get("hangs", False))
         role.refuses = int(wanted.get("refuses", 0))
         role.error_rate = float(wanted.get("error_rate", 0.0))
         role.extra_ms = float(wanted.get("extra_ms", 0.0))
@@ -226,5 +233,5 @@ async def faults(request: Request):
 async def stats():
     return _json({name: {
         "capacity": role.capacity, "served": role.served, "failed": role.failed, "held": role.held, "peak": role.peak,
-        "down": role.down, "refuses": role.refuses, "error_rate": role.error_rate, "extra_ms": role.extra_ms,
+        "down": role.down, "hangs": role.hangs, "refuses": role.refuses, "error_rate": role.error_rate, "extra_ms": role.extra_ms,
     } for name, role in ROLES.items()})

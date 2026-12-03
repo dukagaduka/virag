@@ -168,6 +168,7 @@ def test_tiles_the_reranker_leaves_out_are_counted(make_client):
 @pytest.mark.parametrize("error, reason", [
     (ApiError(status_code=503, message="Cannot reach http://reranker/score"), "outage"),
     (ApiError(status_code=503, message="rejected", details={"upstream_status": 400}), "refusal"),
+    (ApiError(status_code=503, message="not called for a while", code="RERANKER_RESTING"), "resting"),
 ])
 def test_a_rerank_fallback_is_counted_by_its_reason(make_client, error, reason):
     client = _reranked(make_client, FakeReranker(error=error))

@@ -1,5 +1,6 @@
 """RerankerClient: both wire formats, batching with scores kept in input order, the
-startup probe, and how failures are classified for the chat fallback."""
+startup probe, how failures are classified for the chat fallback, and the rest a
+reranker that keeps failing is given."""
 
 from __future__ import annotations
 
@@ -147,3 +148,88 @@ def test_unreachable_reranker_is_an_outage():
         _run(reranker.score("q", ["img-1"]))
 
     assert e.value.status_code == 503 and not RerankerClient.rejected(e.value)
+
+
+# ---------------------------------------------------------------------------
+# a reranker that keeps failing is given a rest
+# ---------------------------------------------------------------------------
+def _outage(reranker: RerankerClient) -> ApiError:
+    with pytest.raises(ApiError) as e:
+        _run(reranker.score("q", ["img-1"]))
+
+    return e.value
+
+
+def test_a_reranker_that_keeps_failing_is_not_called():
+    reranker = _reranker()
+    seen = _mock(reranker, lambda req, n: httpx2.Response(503, json={"error": "loading"}))
+
+    for _ in range(RerankerClient.FAILURES_BEFORE_REST):
+        assert _outage(reranker).code == "NOT_READY"
+
+    assert len(seen) == RerankerClient.FAILURES_BEFORE_REST
+
+    told = _outage(reranker)
+
+    assert (told.status_code, told.code) == (503, RerankerClient.RESTING)
+    assert "Retry-After" in told.headers
+    assert not RerankerClient.rejected(told)
+    assert len(seen) == RerankerClient.FAILURES_BEFORE_REST     # no request was made
+
+
+def test_a_query_of_several_batches_is_one_failure():
+    reranker = _reranker(batch_size=1)
+    _mock(reranker, lambda req, n: httpx2.Response(503, json={"error": "loading"}))
+
+    for _ in range(RerankerClient.FAILURES_BEFORE_REST - 1):
+        with pytest.raises(ApiError):
+            _run(reranker.score("q", ["img-1", "img-2", "img-3"]))
+
+    assert not reranker.breaker.resting
+
+
+def test_a_reranker_that_refuses_is_never_given_a_rest():
+    reranker = _reranker()
+    seen = _mock(reranker, lambda req, n: httpx2.Response(400, json={"error": "images are not supported"}))
+
+    for _ in range(3 * RerankerClient.FAILURES_BEFORE_REST):
+        assert RerankerClient.rejected(_outage(reranker))
+
+    assert len(seen) == 3 * RerankerClient.FAILURES_BEFORE_REST
+
+
+def test_after_the_rest_one_query_tries_the_reranker_again():
+    reranker = _reranker()
+    now = [0.0]
+    reranker.breaker.clock = lambda: now[0]
+    down = [True]
+
+    def handle(req, n):
+        return httpx2.Response(503, json={"error": "loading"}) if down[0] else _scored(json.loads(req.content), "score")
+
+    seen = _mock(reranker, handle)
+
+    for _ in range(RerankerClient.FAILURES_BEFORE_REST):
+        _outage(reranker)
+
+    now[0] += RerankerClient.REST_SEC
+    assert _outage(reranker).code == "NOT_READY"                # the trial was made, and failed
+    assert _outage(reranker).code == RerankerClient.RESTING
+
+    now[0] += RerankerClient.REST_SEC
+    down[0] = False
+
+    assert _run(reranker.score("q", ["img-3"])) == [0.3]        # the trial, answered
+    assert _run(reranker.score("q", ["img-5"])) == [0.5]
+    assert len(seen) == RerankerClient.FAILURES_BEFORE_REST + 3
+
+
+def test_no_images_is_no_call_even_while_resting():
+    reranker = _reranker()
+    _mock(reranker, lambda req, n: httpx2.Response(503, json={"error": "loading"}))
+
+    for _ in range(RerankerClient.FAILURES_BEFORE_REST):
+        _outage(reranker)
+
+    assert _run(reranker.score("q", [])) == []
+    assert reranker.breaker.resting

@@ -6,10 +6,14 @@ from __future__ import annotations
 import base64
 import logging
 
+import httpx2
+
+from virag.clients.reranker_client import RerankerClient
 from virag.errors import ApiError
 from virag.settings import RerankerSettings
 
 from conftest import FakeReranker, FakeRetriever, FakeStore, FakeTiler, FakeVLM, hit_for, make_settings, tile_bytes
+from test_http_service import _HTTP, _mock
 
 
 def _store():
@@ -93,6 +97,39 @@ def test_reranker_down_falls_back_to_the_retriever_order(make_client, caplog):
     assert _sent_tiles(vlm) == [0, 1]                                # Qdrant's order, cut to top_n
     assert all("rerank_score" not in s for s in r.json()["sources"])
     assert [rec.levelno for rec in caplog.records if "rerank failed" in rec.message] == [logging.WARNING]
+
+
+def test_a_resting_reranker_falls_back_without_a_warning(make_client, caplog):
+    vlm = FakeVLM()
+    resting = FakeReranker(error=ApiError(status_code=503, message="not called for a while", code=RerankerClient.RESTING))
+    client = make_client(settings=_settings(), vlm=vlm, store=_store(), retriever=FakeRetriever(),
+                         reranker=resting, tiler=FakeTiler())
+
+    with caplog.at_level(logging.INFO):
+        r = _ask(client, {})
+
+    assert r.status_code == 200
+    assert _sent_tiles(vlm) == [0, 1]                                # Qdrant's order, cut to top_n
+    assert all("rerank_score" not in s for s in r.json()["sources"])
+    assert [rec.levelno for rec in caplog.records if "rerank skipped" in rec.message] == [logging.INFO]
+    assert not [rec for rec in caplog.records if "rerank failed" in rec.message]
+
+
+def test_chats_stop_calling_a_reranker_that_keeps_failing(make_client, caplog):
+    """The real client behind the chat: after its failures in a row the next chats are
+    answered without a call to it."""
+    reranker = RerankerClient("http://reranker", "reranker", "k", api="score", batch_size=8, max_retries=0, **_HTTP)
+    seen = _mock(reranker, lambda req, n: httpx2.Response(503, json={"error": "loading"}))
+    client = make_client(settings=_settings(), vlm=FakeVLM(), store=_store(), retriever=FakeRetriever(),
+                         reranker=reranker, tiler=FakeTiler())
+
+    with caplog.at_level(logging.WARNING):
+        answers = [_ask(client, {}).status_code for _ in range(RerankerClient.FAILURES_BEFORE_REST + 3)]
+
+    assert answers == [200] * len(answers)
+    assert len(seen) == RerankerClient.FAILURES_BEFORE_REST
+    assert len([rec for rec in caplog.records if "rerank failed" in rec.message]) == RerankerClient.FAILURES_BEFORE_REST
+    assert len([rec for rec in caplog.records if "it is not called for the next" in rec.message]) == 1
 
 
 def test_reranker_refusal_falls_back_and_logs_an_error(make_client, caplog):

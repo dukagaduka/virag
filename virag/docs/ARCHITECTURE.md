@@ -82,7 +82,13 @@ When RAG is on, `Rag.augment` (`rag.py`) runs before the upstream call:
    best first and cut to `top_n`. A failing reranker (down, overloaded, or refusing the
    request) does not fail the chat: it is logged — a refusal or an unreadable reply as
    an error, being a contract mismatch, an outage as a warning — and the tiles keep the
-   retriever's order, cut to `top_n`. Without a reranker all `top_k` tiles go on.
+   retriever's order, cut to `top_n`. A reranker that fails 5 queries in a row by being
+   down, silent or overloaded is given a rest (a circuit breaker, `clients/breaker.py`,
+   kept by each process for itself): for 30 s it is not called at all, so a chat takes
+   the retriever's order at once instead of waiting out `RERANKER_TIMEOUT_SEC`; then one
+   query tries it — answered, the reranker is called as before; failed, it rests
+   another 30 s. A refusal is an answer and never gives it a rest. Without a reranker
+   all `top_k` tiles go on.
 7. **Inject.** Prepend, into the last user message, a `framing_text` text part followed
    by one `image_url` part per surviving tile (`data:image/jpeg;base64,…`), then the
    caller's original content. Structure preserved for both string and multimodal
@@ -473,4 +479,5 @@ virag/
     ops.py               # /health, /ready, /metrics
   clients/
     retriever_client.py  reranker_client.py  qdrant_store.py  valkey_store.py  tiler_client.py  vlm_client.py
+    breaker.py           # Breaker: the rest an upstream that keeps failing is given (the reranker)
 ```

@@ -10,7 +10,10 @@ Four phases, each with its progress bar:
            spread over the replicas, at once. With `--chat-rate R` the questions arrive R
            a second whether or not the earlier ones were answered, as real callers do:
            above what the stand can serve, that is an overload, and the run then waits
-           for what was asked to be answered (`drain_seconds`);
+           for what was asked to be answered (`drain_seconds`). With `--fault` a stub
+           upstream fails for a part of the load: `--fault reranker:hangs=1@80-160` makes
+           the reranker hang from the 80th second to the 160th (`down`, `hangs`,
+           `refuses`, `error_rate`, `extra_ms` — what the stub's `/_stub/faults` takes);
   settle   wait for the job in flight and for reconcile to finish what the load left;
   verify   read what Qdrant and the tiler hold and compare them.
 
@@ -135,6 +138,30 @@ class Documents:
         return {"doc_type": "PDF", "metadata": name}, {"document": (f"{index}.pdf", cls.pdf(index), "application/pdf")}
 
 
+@dataclass(frozen=True)
+class Fault:
+    """What a stub upstream does wrong for a part of the load: `reranker:hangs=1@80-160`."""
+
+    role: str
+    wrong: dict                         # as the stub's /_stub/faults takes it
+    begins: float                       # seconds since the load began
+    ends: float
+
+
+    @classmethod
+    def parse(cls, text: str) -> Fault:
+        try:
+            what, when = text.split("@")
+            role, setting = what.split(":")
+            name, value = setting.split("=")
+            begins, ends = (float(second) for second in when.split("-"))
+
+            return cls(role, {name: float(value)}, begins, ends)
+
+        except ValueError:
+            raise SystemExit(f"--fault {text!r}: expected ROLE:NAME=VALUE@FROM-TO, e.g. reranker:hangs=1@80-160") from None
+
+
 @dataclass
 class Sample:
     kind: str
@@ -183,8 +210,9 @@ class Recorder:
 
 
     def summary(self, duration: float) -> dict:
-        """Per kind: how many, how they ended, how long the answered ones took, and whether
-        the last third of the run was slower than the first."""
+        """Per kind: how many, how they ended, how long the answered ones took, and how
+        each third of the run went — whether the last was slower than the first, and what
+        a fault in the middle did."""
         out = {}
 
         for kind in sorted({sample.kind for sample in self.samples}):
@@ -192,6 +220,7 @@ class Recorder:
             answered = [sample for sample in mine if sample.outcome.startswith("2")]
             times = [sample.seconds for sample in answered]
             early = [sample.seconds for sample in answered if sample.at < duration / 3]
+            middle = [sample.seconds for sample in answered if duration / 3 <= sample.at < 2 * duration / 3]
             late = [sample.seconds for sample in answered if sample.at >= 2 * duration / 3]
 
             out[kind] = {
@@ -203,7 +232,9 @@ class Recorder:
                 "p99": self.percentile(times, 0.99),
                 "max": round(max(times), 3) if times else None,
                 "p95_first_third": self.percentile(early, 0.95),
+                "p95_middle_third": self.percentile(middle, 0.95),
                 "p95_last_third": self.percentile(late, 0.95),
+                "answered_by_third": [len(early), len(middle), len(late)],
             }
 
         return out
@@ -323,6 +354,7 @@ class Run:
         self.args = args
         self.stand = Stand(args)
         self.recorder = Recorder()
+        self.faults = [Fault.parse(text) for text in args.fault]
 
         self.enrolled = args.docs                              # documents 0 … enrolled-1 exist
         self.series: dict[str, list] = defaultdict(list)       # replica → [(at, rss, waiting, inflight)]
@@ -399,6 +431,8 @@ class Run:
 
         if args.revision_every > 0:
             workers.append(asyncio.create_task(self.revisions(deadline)))
+
+        workers += [asyncio.create_task(self.fault(fault)) for fault in self.faults]
 
         with tqdm(total=args.duration, desc="load", unit="s", file=sys.stderr, dynamic_ncols=True, mininterval=5,
                   bar_format="{l_bar}{bar}| {n:.0f}/{total:.0f}s [{elapsed}<{remaining}]{postfix}") as bar:
@@ -610,6 +644,20 @@ class Run:
                 self.recorder.add(kind, started, type(e).__name__, request_id, repr(e))
 
 
+    async def fault(self, fault: Fault) -> None:
+        """Make a stub upstream fail for its part of the load; it is cleared whatever happens."""
+        url = f"{self.stand.stub}/_stub/faults"
+
+        await asyncio.sleep(fault.begins)
+        await self.stand.http.post(url, json={fault.role: fault.wrong})
+
+        try:
+            await asyncio.sleep(fault.ends - fault.begins)
+
+        finally:
+            await self.stand.http.post(url, json={fault.role: {}})
+
+
     async def sampler(self) -> None:
         """Every few seconds, to the end of the drain: each replica's memory, its queue
         for a slot, its requests in flight."""
@@ -754,6 +802,8 @@ def main() -> None:
     parser.add_argument("--stream-share", type=float, default=0.5, help="share of chats that are streamed")
     parser.add_argument("--long-share", type=float, default=0.02, help="share of chats whose question is too long for the retriever")
     parser.add_argument("--revision-every", type=float, default=45, help="seconds between revision / rollback starts; 0 = none")
+    parser.add_argument("--fault", action="append", default=[], metavar="ROLE:NAME=VALUE@FROM-TO",
+                        help="a stub upstream's fault for a part of the load, e.g. reranker:hangs=1@80-160; may be given more than once")
     parser.add_argument("--sample-every", type=float, default=5, help="seconds between looks at the replicas' metrics")
     parser.add_argument("--settle", type=float, default=240, help="at most this long for the job and reconcile to finish")
     parser.add_argument("--quiet", type=float, default=35, help="this long with nothing running or pending = settled")
@@ -762,6 +812,9 @@ def main() -> None:
     parser.add_argument("--memory-growth", type=float, default=1.5, help="a replica's RSS may end this many times what it was after the seed")
     parser.add_argument("--gate", action="store_true", help="exit 1 unless every criterion is met")
     args = parser.parse_args()
+
+    if any(Fault.parse(text).ends > args.duration for text in args.fault):
+        parser.error("a --fault must end within --duration")
 
     report = asyncio.run(Run(args).run())
 
