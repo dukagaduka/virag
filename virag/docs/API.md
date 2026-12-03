@@ -65,11 +65,12 @@ reranker that fails never fails the chat: that request takes the retriever's ord
 to `top_n`, and virag logs it (see [CONFIG.md](CONFIG.md#reranker-optional)).
 
 A retrieved tile the tiler refuses (gone, quarantined, or hashing differently than
-enrolled) is skipped. Two failures fail the whole request instead of answering without
-context: a tiler that is unreachable or not serving (`503 NOT_READY`), and a tile the
-tiler now renders by another `render_version` than the one it was embedded from
-(`409 RENDER_VERSION_MISMATCH` — the collection is stale and must be rebuilt with
-[`POST /revision`](#post-revision)).
+enrolled) is skipped. Three failures fail the whole request instead of answering without
+context: a tiler that is unreachable or not serving (`503 NOT_READY`), a tiler that
+refuses virag itself (`502 UPSTREAM_FAILURE` — `TILER_API_KEY` no longer matches the
+tiler's), and a tile the tiler now renders by another `render_version` than the one it
+was embedded from (`409 RENDER_VERSION_MISMATCH` — the collection is stale and must be
+rebuilt with [`POST /revision`](#post-revision)).
 
 ```bash
 # RAG on with defaults
@@ -298,13 +299,14 @@ Every error uses one shape:
 | `403` | `FORBIDDEN` | The user key on an admin route (`/enroll`, `/revision*`). |
 | `409` | `RENDER_VERSION_MISMATCH` | A retrieved tile is rendered by another `render_version` than it was embedded from — rebuild with `POST /revision`. |
 | `409` | `ENROLL_IN_PROGRESS` | `/enroll` of a document another request is enrolling right now (`details.doc_id`); retry once it is done. |
-| `422` | `UNPROCESSABLE` | Bad request body/JSON, invalid `rag` field, RAG on with no query text, bad `metadata`. |
-| `502` | `UPSTREAM_FAILURE` | A backend (VLM, tiler, retriever, Qdrant) could not be reached. |
-| `503` | `NOT_READY` | Queried before startup finished wiring backends; the tiler is unreachable / not serving during a RAG chat; Valkey is unreachable during an enroll or a revision call. |
+| `422` | `UNPROCESSABLE` | Bad request body/JSON, invalid `rag` field, RAG on with no query text, bad `metadata`; a question or a tile the retriever will not take (too long for the model, say) — its own words are in the message. The same request would fail the same way. |
+| `502` | `UPSTREAM_FAILURE` | A backend refuses what virag sent it (a wrong key, model or route — `details.upstream_status` is its 4xx), the VLM could not be reached, or the tiler failed a stream it had begun. Waiting does not help: it is the deployment's to fix. |
+| `503` | `NOT_READY` | A backend is unreachable, timed out or answered 5xx / 408 / 429 (`details.upstream_status`); the tiler is not serving during a RAG chat; Valkey is unreachable during an enroll or a revision call; queried before startup finished. Worth trying again. |
 | `500` | `INTERNAL_ERROR` | Unexpected server error. |
 
 A document the tiler refuses before it starts on it comes back from `/enroll` with the
 tiler's own status — `400`, `403` (a blocked URL), `409` (the same bytes are being
 ingested by another request), `413`, `415`, `422` — and the tiler's code in
 `details.tiler_code`: it is the caller's to fix, not an outage. Anything else the tiler
-fails with is `503` (before the stream) or `502` (an error inside it).
+fails with before the stream is `503` (it is failing) or `502` (it refuses virag itself);
+an error inside the stream is `502`.

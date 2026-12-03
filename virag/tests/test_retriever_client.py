@@ -103,19 +103,49 @@ def test_rejected_batch_falls_back_to_single_items():
     assert [len(body["input"]) for body in _bodies(seen)] == [3, 1, 1, 1]
 
 
-def test_rejected_single_item_is_an_error():
+def test_rejected_single_item_is_the_callers_to_change():
     retriever = _retriever(batch_size=4)
+    said = {"error": {"message": "This model's maximum context length is 8192 tokens", "type": "BadRequestError", "code": 400}}
 
     def handler(req, n):
         body = json.loads(req.content)
-        return httpx2.Response(422) if "bad" in body["input"] else _ok(body)
+        return httpx2.Response(400, json=said) if "bad" in body["input"] else _ok(body)
 
     _mock(retriever, handler)
 
     with pytest.raises(ApiError) as exc:
         _run(retriever.embed_texts(["a", "bad"]))
 
-    assert exc.value.details["upstream_status"] == 422
+    # Not "come back later": the same input would be rejected again.
+    assert (exc.value.status_code, exc.value.code) == (422, "UNPROCESSABLE")
+    assert exc.value.message == "The retriever rejected an input: This model's maximum context length is 8192 tokens"
+    assert exc.value.details["upstream_status"] == 400
+
+
+@pytest.mark.parametrize("body, said", [
+    (b'{"detail": "too long"}', "{'detail': 'too long'}"),
+    (b"plain text from a proxy", "plain text from a proxy"),
+    (b"", "status 413"),
+])
+def test_a_rejection_is_told_in_the_upstreams_words_whatever_its_shape(body, said):
+    retriever = _retriever(batch_size=4)
+    _mock(retriever, lambda req, n: httpx2.Response(413, content=body))
+
+    with pytest.raises(ApiError) as exc:
+        _run(retriever.embed_texts(["one"]))
+
+    assert (exc.value.status_code, exc.value.message) == (422, f"The retriever rejected an input: {said}")
+
+
+@pytest.mark.parametrize("upstream, status", [(401, 502), (404, 502), (500, 503)])
+def test_a_retriever_that_refuses_us_or_fails_is_not_the_callers_fault(upstream, status):
+    retriever = _retriever(batch_size=4, max_retries=0)
+    _mock(retriever, lambda req, n: httpx2.Response(upstream, json={"error": "x"}))
+
+    with pytest.raises(ApiError) as exc:
+        _run(retriever.embed_texts(["one"]))
+
+    assert exc.value.status_code == status and exc.value.details["upstream_status"] == upstream
 
 
 def test_transient_failure_retries_the_batch_not_singles():

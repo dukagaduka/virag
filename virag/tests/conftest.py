@@ -338,6 +338,7 @@ class FakeTiler:
     RENDER_VERSION_MISMATCH = TilerClient.RENDER_VERSION_MISMATCH
     unavailable = staticmethod(TilerClient.unavailable)
     unknown_doc = staticmethod(TilerClient.unknown_doc)
+    rejects_us = staticmethod(TilerClient.rejects_us)
 
     mark_pending = TilerClient.mark_pending
     mark_enrolled = TilerClient.mark_enrolled

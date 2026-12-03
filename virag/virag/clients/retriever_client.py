@@ -33,6 +33,7 @@ class RetrieverClient(OpenAIService):
     # too large, unsupported batch shape) rather than failing transiently. Only these
     # split a batch into single-item requests; transient failures are retried as-is by
     # the transport, since splitting would multiply load on an already struggling upstream.
+    # A single item rejected so is the caller's to change: 422, not "come back later".
     SPLIT_STATUSES = frozenset({400, 413, 422})
 
 
@@ -225,8 +226,9 @@ class RetrieverClient(OpenAIService):
 
         if not response.is_success:
             if len(units) == 1:
-                raise not_ready(
-                    f"Upstream {self.route} rejected an item during embedding",
+                # The model will not take this text or image, and never will: the caller's to change.
+                raise unprocessable(
+                    f"The retriever rejected an input: {self._said(response)}",
                     **self._upstream_details(response),
                 )
 
@@ -244,6 +246,18 @@ class RetrieverClient(OpenAIService):
             raise unprocessable(f"Upstream {self.route} returned {len(vectors)} vectors for {len(units)} inputs")
 
         return vectors
+
+
+    @classmethod
+    def _said(cls, response: httpx2.Response) -> str:
+        """What the upstream said its error was, in its own words."""
+        body = cls._error_body(response)
+        error = body.get("error", body) if isinstance(body, dict) else body
+
+        if isinstance(error, dict):
+            error = error.get("message") or error
+
+        return str(error)[:500] or f"status {response.status_code}"
 
 
     @staticmethod

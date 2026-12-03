@@ -33,6 +33,7 @@ The report (`python load.py --help` for every knob) ends with a `verdict`:
 |---|---|
 | `answers` | no 5xx but a 503 that carries `Retry-After`; no dropped connection |
 | `streams` | every streamed answer ends with `[DONE]`, its sources before it |
+| `refusals` | a question too long for the retriever (one in `--long-share`) is answered 4xx, never "come back later" |
 | `latency` | the p95 of the last third of the run is at most `--latency-growth` × the first third's |
 | `memory` | a replica's RSS ends at most `--memory-growth` × what it was after the seed |
 | `invariant` | every Qdrant point belongs to a tiler doc; every enrolled doc has exactly its tiles as points; no doc is left pending (enroll begun, never finished) or unmarked (taken by the tiler, never by virag) |
@@ -44,5 +45,6 @@ While a run goes on the stub can be told to misbehave:
 
 ```bash
 docker compose exec stub curl -s -X POST localhost:8000/_stub/faults -d '{"vlm": {"down": true}}'
+docker compose exec stub curl -s -X POST localhost:8000/_stub/faults -d '{"retriever": {"refuses": 401}}'
 docker compose exec stub curl -s localhost:8000/_stub/stats
 ```

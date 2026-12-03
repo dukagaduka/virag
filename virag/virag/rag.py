@@ -30,7 +30,7 @@ from virag.clients.qdrant_store import Hit, QdrantStore
 from virag.clients.reranker_client import RerankerClient
 from virag.clients.retriever_client import RetrieverClient
 from virag.clients.tiler_client import TilerClient
-from virag.errors import ApiError, not_ready, unprocessable
+from virag.errors import ApiError, bad_gateway, not_ready, unprocessable
 from virag.settings import RagSettings, RerankerSettings, RetrieverSettings
 from virag.utils import gather
 
@@ -280,10 +280,11 @@ class Rag:
     async def _fetch_tile(self, hit: Hit) -> RetrievedTile | None:
         """One hit's tile, or None for a tile to skip.
 
-        Two failures are the whole request's, never quietly answered without tiles: a tile
-        the tiler now renders by another render_version than the one it was embedded from
-        (409 RENDER_VERSION_MISMATCH — the collection is stale and must be rebuilt), and a
-        tiler that is unreachable or not serving (503 NOT_READY).
+        Three failures are the whole request's, never quietly answered without tiles: a
+        tile the tiler now renders by another render_version than the one it was embedded
+        from (409 RENDER_VERSION_MISMATCH — the collection is stale and must be rebuilt), a
+        tiler that is unreachable or not serving (503 NOT_READY), and a tiler that refuses
+        virag itself (502 — its key changed under a running virag: no tile will come).
         """
         doc_id, tile_num = hit.point.doc_id, hit.point.tile_num
         render_version = hit.point.render_version or None
@@ -297,6 +298,12 @@ class Rag:
 
             if self.tiler.unavailable(e):
                 raise not_ready(f"The tiler is not ready: {e.message}", **(e.details or {})) from e
+
+            if self.tiler.rejects_us(e):
+                raise bad_gateway(
+                    "The tiler refuses virag's requests: TILER_API_KEY must be the tiler's own value",
+                    **(e.details or {}),
+                ) from e
 
             metrics.RAG_TILES.labels("refused").inc()
             log.warning("skipping tile (doc_id=%s tile_num=%s): %s", doc_id, tile_num, e.message)

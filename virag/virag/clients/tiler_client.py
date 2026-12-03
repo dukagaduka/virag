@@ -208,6 +208,13 @@ class TilerClient(HttpService):
 
 
     @staticmethod
+    def rejects_us(e: ApiError) -> bool:
+        """The tiler refuses virag itself (401, 403) — its key changed, or something in
+        front of it turns virag away: every call will fail so, whatever it asks for."""
+        return (e.details or {}).get("upstream_status") in (401, 403)
+
+
+    @staticmethod
     def unknown_doc(e: ApiError) -> bool:
         """The tiler does not hold the document a call named (404)."""
         return (e.details or {}).get("upstream_status") == 404

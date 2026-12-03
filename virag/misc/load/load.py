@@ -22,6 +22,8 @@ What the report judges (`verdict`; `--gate` turns a failed one into exit code 1)
 
   answers    no 5xx but a 503 that carries Retry-After, no dropped connection;
   streams    every streamed answer ends with [DONE], its sources before it;
+  refusals   a question the retriever will not take (one in `--long-share` is too long
+             for it) is answered 4xx — the caller's to change — never "come back later";
   latency    the p95 of the last third of the run is not far above the first third's;
   memory     a replica's RSS at the end is not far above what it was after the seed;
   invariant  every point in Qdrant belongs to a tiler doc; every enrolled doc has exactly
@@ -533,10 +535,17 @@ class Run:
         stream = random.random() < self.args.stream_share
         kind = "chat_stream" if stream else "chat"
         request_id = self.recorder.name(kind)
+        question = "What about " + " ".join(random.choices(WORDS, k=4)) + "?"
+
+        # Now and then a question the retriever will not take: longer than its context.
+        if too_long := random.random() < self.args.long_share:
+            kind, request_id = "chat_too_long", self.recorder.name("chat_too_long")
+            question = " ".join(random.choices(WORDS, k=1200))
+
         body = {
             "model": "stub-vlm", "stream": stream, "max_tokens": 48,
             "rag": {"include_sources": True},
-            "messages": [{"role": "user", "content": "What about " + " ".join(random.choices(WORDS, k=4)) + "?"}],
+            "messages": [{"role": "user", "content": question}],
         }
         started = time.monotonic()
 
@@ -545,6 +554,9 @@ class Run:
                 f"{self.stand.replica()}/v1/chat/completions", json=body, headers={**USER, "X-Request-ID": request_id},
             )
             self.recorder.add(kind, started, str(answer.status_code), request_id, self.detail(answer))
+
+            if too_long and not 400 <= answer.status_code < 500:
+                self.recorder.anomalies["long_question_not_refused_as_the_callers"] += 1
 
             if answer.status_code == 200:
                 self.check_answer(answer, stream)
@@ -680,10 +692,13 @@ class Run:
             if numbers["rss_mib_last"] and numbers["rss_mib_last"] > args.memory_growth * max(numbers["rss_mib_after_seed"], 1)
         }
         invariant = report["invariant"]
+        streams = {name: count for name, count in report["anomalies"].items() if name.startswith(("stream", "answer"))}
+        refusals = {name: count for name, count in report["anomalies"].items() if name.startswith("long_question")}
 
         return {
             "answers": {"met": not unexpected, "unexpected": len(unexpected), "of": len(samples)},
-            "streams": {"met": not report["anomalies"], "anomalies": report["anomalies"]},
+            "streams": {"met": not streams, "anomalies": streams},
+            "refusals": {"met": not refusals, "anomalies": refusals},
             "latency": {"met": not slower, "p95_first_vs_last_third": slower},
             "memory": {"met": not heavier, "rss_after_seed_vs_last": heavier},
             "invariant": {
@@ -736,6 +751,7 @@ def main() -> None:
     parser.add_argument("--chat-rate", type=float, default=0, help="questions a second, answered or not, instead of --chat workers; 0 = off")
     parser.add_argument("--enroll", type=int, default=4, help="enroll workers")
     parser.add_argument("--stream-share", type=float, default=0.5, help="share of chats that are streamed")
+    parser.add_argument("--long-share", type=float, default=0.02, help="share of chats whose question is too long for the retriever")
     parser.add_argument("--revision-every", type=float, default=45, help="seconds between revision / rollback starts; 0 = none")
     parser.add_argument("--sample-every", type=float, default=5, help="seconds between looks at the replicas' metrics")
     parser.add_argument("--settle", type=float, default=240, help="at most this long for the job and reconcile to finish")

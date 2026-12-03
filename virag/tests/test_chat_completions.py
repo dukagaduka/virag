@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 
-from virag.errors import ApiError
+import pytest
+
+from virag.errors import ApiError, bad_gateway, unprocessable
 
 from conftest import FakeRetriever, FakeStore, FakeTiler, FakeVLM, hit_for
 
@@ -228,6 +230,68 @@ def test_streaming_sources_spliced_before_done(make_client):
     text = r.text
     assert '"sources"' in text
     assert text.index('"sources"') < text.index("[DONE]")     # spliced before the sentinel
+
+
+@pytest.mark.parametrize("upstream", [401, 403])
+def test_a_tiler_that_refuses_virag_fails_the_request_instead_of_answering_without_tiles(make_client, upstream):
+    """The tiler's key was changed under a running virag: no tile will come for any hit."""
+    tiler, vlm = FakeTiler(), FakeVLM()
+
+    async def refused(doc_id, tile_num, *, render_version=None, bulk=False):
+        raise bad_gateway("Upstream http://tiler/doc/x/tiles/0 refused the tile fetch", upstream_status=upstream)
+
+    tiler.get_tile = refused
+    client = make_client(vlm=vlm, store=_rag_store(), retriever=FakeRetriever(), tiler=tiler)
+
+    r = client.post("/v1/chat/completions", json={
+        "model": "m", "messages": [{"role": "user", "content": "q"}], "rag": {"include_sources": True},
+    })
+
+    assert (r.status_code, r.json()["error"]["code"]) == (502, "UPSTREAM_FAILURE")
+    assert "TILER_API_KEY" in r.json()["error"]["message"] and r.json()["error"]["details"]["upstream_status"] == upstream
+    assert vlm.complete_bodies == []                                   # never answered from the model's own knowledge
+
+
+@pytest.mark.parametrize("upstream", [404, 409, 410])
+def test_a_tile_the_tiler_will_not_give_is_only_that_tile(make_client, upstream):
+    """Gone from the tiler, being ingested again, quarantined: the other tiles are good."""
+    tiler, vlm = FakeTiler(), FakeVLM()
+    fetch = tiler.get_tile
+
+    async def one_refused(doc_id, tile_num, *, render_version=None, bulk=False):
+        if tile_num == 0:
+            raise bad_gateway("Upstream http://tiler/doc/x/tiles/0 refused the tile fetch", upstream_status=upstream)
+
+        return await fetch(doc_id, tile_num, render_version=render_version, bulk=bulk)
+
+    tiler.get_tile = one_refused
+    client = make_client(vlm=vlm, store=_rag_store(), retriever=FakeRetriever(), tiler=tiler)
+
+    r = client.post("/v1/chat/completions", json={
+        "model": "m", "messages": [{"role": "user", "content": "q"}], "rag": {"include_sources": True},
+    })
+
+    assert r.status_code == 200
+    assert [source["tile_num"] for source in r.json()["sources"]] == [1]
+
+
+def test_a_question_the_retriever_rejects_is_the_callers_422(make_client):
+    retriever = FakeRetriever()
+
+    async def too_long(texts, *, bulk=False):
+        raise unprocessable("The retriever rejected an input: maximum context length is 8192 tokens", upstream_status=400)
+
+    retriever.embed_texts = too_long
+    vlm = FakeVLM()
+    client = make_client(vlm=vlm, store=_rag_store(), retriever=retriever, tiler=FakeTiler())
+
+    r = client.post("/v1/chat/completions", json={
+        "model": "m", "messages": [{"role": "user", "content": "a very long question"}], "rag": True,
+    })
+
+    assert (r.status_code, r.json()["error"]["code"]) == (422, "UNPROCESSABLE")
+    assert "maximum context length" in r.json()["error"]["message"]
+    assert vlm.complete_bodies == []                                   # the VLM was never asked
 
 
 def test_invalid_json_body_is_422(make_client):

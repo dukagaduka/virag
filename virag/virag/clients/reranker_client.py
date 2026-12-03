@@ -118,7 +118,7 @@ class RerankerClient(OpenAIService):
         contract mismatch to fix, as opposed to a reranker that is down or overloaded."""
         status = (e.details or {}).get("upstream_status")
 
-        return e.status_code == 422 or (status is not None and 400 <= status < 500 and status not in (408, 429))
+        return e.status_code == 422 or (status is not None and 400 <= status < 500 and not OpenAIService.transient(status))
 
 
     @classmethod

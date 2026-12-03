@@ -61,8 +61,10 @@ When RAG is on, `Rag.augment` (`rag.py`) runs before the upstream call:
 4. **Fetch tiles.** For each hit, call doc-tiler `GET /doc/{doc_id}/tiles/{tile_num}`
    (concurrently) and base64-encode the JPEG. A tile the tiler refuses (`404`, `410`,
    its own hash `409`, …) is logged and **skipped**, not fatal. A tiler that is
-   unreachable or not serving (`503`) fails the request with `503 NOT_READY` — virag
-   does not answer without its context.
+   unreachable or not serving (`503`) fails the request with `503 NOT_READY`, and one
+   that refuses virag itself (`401`, `403` — its key was changed under a running virag,
+   so no tile would come) with `502 UPSTREAM_FAILURE` — virag does not answer without
+   its context.
 5. **Integrity check.** Each hit's Qdrant payload carries the `render_version` and the
    `image_hash` recorded at enroll time. A tile whose `X-Render-Version` differs from
    the payload's fails the whole request with `409 RENDER_VERSION_MISMATCH` (the first
@@ -126,7 +128,9 @@ Five typed async clients, each built from its settings block and given a
 the rules that span virag processes live in the Coordinator (§10).
 
 The HTTP ones share `HttpService`: one pooled client per upstream, retries with jittered
-backoff, one mapping of transport and status errors to `ApiError`, and TCP keepalive on
+backoff, one mapping of transport and status errors to `ApiError` (unreachable, timed
+out, 5xx / 408 / 429 → `503`: it may yet answer; any other 4xx → `502`: it refuses what
+virag sent, and waiting changes nothing), and TCP keepalive on
 every connection — an upstream that vanished without closing its connections is found
 dead by the kernel in about 25 s, so a request waiting on it (an enroll reading the
 tiler's stream, a chat waiting for the VLM) fails then and not at its read timeout,

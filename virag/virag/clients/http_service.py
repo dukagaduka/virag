@@ -21,7 +21,7 @@ import orjson
 
 from virag import metrics
 from virag.request_id import RequestId
-from virag.errors import ApiError, not_found, not_ready, unprocessable
+from virag.errors import ApiError, bad_gateway, not_found, not_ready, unprocessable
 from virag.settings import HttpSettings, UpstreamSettings
 
 
@@ -240,9 +240,10 @@ class HttpService(ABC):
         passthrough_statuses: Collection[int] = (),
         **kwargs,
     ) -> httpx2.Response:
-        """`send` that requires a 2xx: an unreachable upstream or an error status
-        becomes an ApiError(503) naming the `action`. Statuses listed in
-        `passthrough_statuses` are returned instead, for the caller to handle."""
+        """`send` that requires a 2xx: an unreachable upstream becomes an ApiError(503)
+        naming the `action`, an error status the error `_status_error` makes of it.
+        Statuses listed in `passthrough_statuses` are returned instead, for the caller
+        to handle."""
         try:
             response = await self.send(
                 method,
@@ -374,8 +375,20 @@ class HttpService(ABC):
 
     @classmethod
     def _status_error(cls, url: str, action: str, response: httpx2.Response) -> ApiError:
-        """ApiError(503) for an upstream that answered with an error status."""
-        return not_ready(f"Upstream {url} failed during {action}", **cls._upstream_details(response))
+        """The error for an upstream that answered with an error status: 503 while it may
+        yet answer (its own 5xx, 408, 429 — worth coming back for), 502 when it refuses
+        what virag sent (any other 4xx: a wrong key, model or route, a contract that
+        does not fit — waiting changes nothing)."""
+        if cls.transient(response.status_code):
+            return not_ready(f"Upstream {url} failed during {action}", **cls._upstream_details(response))
+
+        return bad_gateway(f"Upstream {url} refused {action}", **cls._upstream_details(response))
+
+
+    @staticmethod
+    def transient(status: int) -> bool:
+        """An error status an upstream may get over by itself: its own failure, a timeout, a throttle."""
+        return status >= 500 or status in (408, 429)
 
 
     @classmethod

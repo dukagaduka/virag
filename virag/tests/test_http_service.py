@@ -261,6 +261,24 @@ def test_request_maps_error_status_to_api_error():
     assert exc.value.details == {"upstream_status": 500, "upstream_error": {"detail": "boom"}}
 
 
+@pytest.mark.parametrize("upstream, status, code", [
+    (500, 503, "NOT_READY"), (502, 503, "NOT_READY"), (503, 503, "NOT_READY"), (504, 503, "NOT_READY"),
+    (408, 503, "NOT_READY"), (429, 503, "NOT_READY"),                    # it may yet answer: come back
+    (400, 502, "UPSTREAM_FAILURE"), (401, 502, "UPSTREAM_FAILURE"), (403, 502, "UPSTREAM_FAILURE"),
+    (404, 502, "UPSTREAM_FAILURE"), (422, 502, "UPSTREAM_FAILURE"),      # it refuses what we sent: waiting changes nothing
+])
+def test_an_upstream_that_refuses_is_told_apart_from_one_that_fails(upstream, status, code):
+    svc = _Service("http://up", max_retries=0, **_HTTP)
+    _mock(svc, lambda req, n: httpx2.Response(upstream, json={"detail": "said"}))
+
+    with pytest.raises(ApiError) as exc:
+        _run(svc._request("GET", "http://up/x", action="the test"))
+
+    assert (exc.value.status_code, exc.value.code) == (status, code)
+    assert exc.value.details == {"upstream_status": upstream, "upstream_error": {"detail": "said"}}
+    assert ("refused" if status == 502 else "failed") in exc.value.message
+
+
 def test_request_maps_unreachable_to_api_error():
     svc = _Service("http://up", max_retries=0, **_HTTP)
 
@@ -524,7 +542,7 @@ def test_tiler_stream_rejecting_our_key_is_not_the_callers_fault():
     with pytest.raises(ApiError) as exc:
         _run(consume())
 
-    assert exc.value.status_code == 503
+    assert (exc.value.status_code, exc.value.code) == (502, "UPSTREAM_FAILURE")    # ours to fix, and no use waiting
     assert exc.value.details["upstream_status"] == 401
 
 
