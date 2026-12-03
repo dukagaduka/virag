@@ -94,6 +94,8 @@ docs/                documentation (see the table above)
 deploy/service/      virag + tiler + Qdrant + Valkey: docker-compose.yaml, .env / virag.env / tiler.env examples, configs/, tiler metadata schema
 deploy/retriever/   vLLM retriever stack: docker-compose.yaml, .env.example, serve_retriever.example.sh
 deploy/reranker/    optional vLLM reranker stack: docker-compose.yaml, .env.example, serve_reranker.example.sh
+misc/                enroll_dir.py (bulk enroll of a directory), setup_volume.py
+misc/load/           the load stand: two replicas + stub upstreams on a closed network, and the run that judges them (README there)
 ```
 
 ## Development
@@ -102,6 +104,9 @@ deploy/reranker/    optional vLLM reranker stack: docker-compose.yaml, .env.exam
 pip install -e '.[dev]'    # fastapi, pydantic-settings, httpx2, qdrant-client, pytest
 pytest -q                  # tests live in tests/
 ```
+
+A run under load — two replicas, concurrent chats, enrolls and revisions, the answers
+and the data judged at the end — needs only docker: see [misc/load/README.md](misc/load/README.md).
 
 Run the app locally against reachable backends:
 

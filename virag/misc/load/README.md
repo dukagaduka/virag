@@ -1,0 +1,45 @@
+# Load stand
+
+A run of virag under load, with everything it needs and nothing it could hurt: two virag
+replicas, the tiler, Qdrant, Valkey and **stub** upstreams (`stub.py`: the retriever, the
+reranker and the VLM as one process with set capacities and latencies) on a docker
+network of their own — no published port, no way out. The runner (`load.py`) joins the
+network, loads the stand and writes a report.
+
+```bash
+cd misc/load
+docker compose build                      # virag-load:local = the virag image + tqdm
+docker compose up -d --wait               # start the replicas one after the other if one exits
+docker compose run --rm -T runner --docs 200 --duration 120 > report.json
+docker compose down -v
+```
+
+`VIRAG_IMAGE` / `TILER_IMAGE` choose the images under test (default `virag:0.1.0`,
+`tiler:3.2.0`); `EMBED_*`, `SCORE_*`, `VLM_*` set the stub's capacities and latencies
+(see `stub.py`). `LOAD_LOG_LEVEL=INFO` makes virag and the tiler log every request.
+
+The run: seed a corpus → load (chats with RAG, half of them streamed; enrolls and
+re-enrolls; a revision or a rollback every so often) → wait for the stand to settle →
+compare Qdrant with the tiler. `--chat N` is a closed loop of N callers; `--chat-rate R`
+is R questions a second whether or not the earlier ones were answered — above what the
+stub's VLM can serve that is an overload.
+
+The report (`python load.py --help` for every knob) ends with a `verdict`:
+
+| Criterion | Met when |
+|---|---|
+| `answers` | no 5xx but a 503 that carries `Retry-After`; no dropped connection |
+| `streams` | every streamed answer ends with `[DONE]`, its sources before it |
+| `latency` | the p95 of the last third of the run is at most `--latency-growth` × the first third's |
+| `memory` | a replica's RSS ends at most `--memory-growth` × what it was after the seed |
+| `invariant` | every Qdrant point belongs to a tiler doc; every enrolled doc has exactly its tiles as points; no doc is left pending (enroll begun, never finished) or unmarked (taken by the tiler, never by virag) |
+
+Every request carries `X-Request-ID: load-<kind>-<n>`; a failure listed in the report is
+found by it in `docker compose logs virag-a virag-b tiler`.
+
+While a run goes on the stub can be told to misbehave:
+
+```bash
+docker compose exec stub curl -s -X POST localhost:8000/_stub/faults -d '{"vlm": {"down": true}}'
+docker compose exec stub curl -s localhost:8000/_stub/stats
+```
