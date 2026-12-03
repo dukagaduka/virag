@@ -193,7 +193,10 @@ async def chat(request: Request):
             yield b"data: " + orjson.dumps(chunk) + b"\n\n"
             await asyncio.sleep(VLM_TOKEN_MS / 1000)
 
-        yield b"data: [DONE]\n\n"
+        # Cut in two, as a network may cut it: whoever looks for the line must not count on one piece.
+        yield b"data: [DO"
+        await asyncio.sleep(0.005)
+        yield b"NE]\n\n"
 
     return StreamingResponse(stream(), media_type="text/event-stream")
 

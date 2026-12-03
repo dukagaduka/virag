@@ -14,6 +14,9 @@ docker compose run --rm -T runner --docs 200 --duration 120 > report.json
 docker compose down -v
 ```
 
+The stub is a little nastier than a real upstream where that costs nothing: it sends the
+closing `data: [DONE]` cut in two chunks.
+
 `VIRAG_IMAGE` / `TILER_IMAGE` choose the images under test (default `virag:0.1.0`,
 `tiler:3.2.0`); `EMBED_*`, `SCORE_*`, `VLM_*` set the stub's capacities and latencies
 (see `stub.py`). `LOAD_LOG_LEVEL=INFO` makes virag and the tiler log every request.

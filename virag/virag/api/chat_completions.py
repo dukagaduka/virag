@@ -106,9 +106,20 @@ async def _stream_response(vlm, body: dict, sources: list[dict] | None) -> Respo
     return StreamingResponse(generate(), status_code=200, media_type=media_type)
 
 
+# The line an OpenAI-compatible stream ends with.
+DONE = b"data: [DONE]"
+
+
 async def _relay(response, sources: list[dict] | None):
     """Relay upstream SSE chunks; when sources are requested, splice a final chunk
-    carrying them just before the `[DONE]` sentinel (as the `usage` chunk is)."""
+    carrying them just before the `[DONE]` line (as the `usage` chunk is).
+
+    The upstream cuts its stream into chunks wherever it likes, so `[DONE]` may arrive
+    in two of them: bytes that could be its beginning are held until the next chunk
+    tells. A chunk that ends an event holds nothing back, so nothing is delayed. The
+    line counts only at a line's start: the same characters inside an answer's text are
+    the answer.
+    """
     if sources is None:
         async for chunk in response.aiter_bytes():
             yield chunk
@@ -121,25 +132,64 @@ async def _relay(response, sources: list[dict] | None):
         + b"\n\n"
     )
 
-    done_marker = b"data: [DONE]"
     spliced = False
+    held = b""                                              # a tail that may be the beginning of DONE
+    before = b"\n"                                          # the byte before `held`: a stream begins at a line's start
 
     async for chunk in response.aiter_bytes():
-        if not spliced and done_marker in chunk:
-            head, _, tail = chunk.partition(done_marker)
+        if spliced:
+            yield chunk
+            continue
 
-            if head:
-                yield head
+        data = held + chunk
+        at = _done_at(data, before)
+
+        if at is not None:
+            if at:
+                yield data[:at]
 
             yield sources_event
-            yield done_marker + tail
-            spliced = True
+            yield data[at:]
 
-        else:
-            yield chunk
+            spliced, held = True, b""
+            continue
+
+        keep = _done_begun(data)
+        ready, held = data[:len(data) - keep], data[len(data) - keep:]
+
+        if ready:
+            before = ready[-1:]
+
+            yield ready
 
     if not spliced:
+        if held:
+            yield held
+
         yield sources_event
+
+
+def _done_at(data: bytes, before: bytes) -> int | None:
+    """Where the DONE line starts in `data` — at a line's start only; `before` is the
+    byte that precedes `data`."""
+    at = data.find(DONE)
+
+    while at >= 0:
+        if (data[at - 1:at] if at else before) == b"\n":
+            return at
+
+        at = data.find(DONE, at + 1)
+
+    return None
+
+
+def _done_begun(data: bytes) -> int:
+    """How many bytes at the end of `data` could be the beginning of DONE."""
+    for length in range(min(len(DONE) - 1, len(data)), 0, -1):
+        if data.endswith(DONE[:length]):
+            return length
+
+    return 0
 
 
 # ---------------------------------------------------------------------------

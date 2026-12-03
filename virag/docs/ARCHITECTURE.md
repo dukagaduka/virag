@@ -103,8 +103,11 @@ reranker scored.
   through verbatim).
 - **Streaming (SSE):** upstream chunks are relayed as-is, and a synthetic
   `chat.completion.chunk` carrying `sources` is spliced in **just before** the `data:
-  [DONE]` sentinel — mirroring how the `usage` chunk is delivered. If `[DONE]` never
-  appears, the sources chunk is appended at the end.
+  [DONE]` sentinel — mirroring how the `usage` chunk is delivered. The sentinel is looked
+  for as a line, not as a chunk: it may arrive cut between two chunks (only bytes that
+  could be its beginning are held back, so no token waits for the next one), and the
+  same characters inside an answer's text are not it. If `[DONE]` never appears, the
+  sources chunk is appended at the end.
 
 ## 5. Authentication
 
