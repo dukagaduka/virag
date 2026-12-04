@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import tempfile
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,11 +53,13 @@ class BlobStore:
 
 
     def ensure_root(self) -> None:
-        """Create the blob root and verify it is writable."""
+        """Create the blob root and verify it is writable. Every check writes a file of
+        its own: readiness probes come from several callers at once, and two of them
+        sharing one name took each other's file away."""
         self.incoming_dir.mkdir(parents=True, exist_ok=True)
-        probe = self.root / ".writable"
-        probe.write_bytes(b"")
-        probe.unlink()
+
+        with tempfile.NamedTemporaryFile(dir=self.root, prefix=".writable-"):
+            pass
 
 
     @staticmethod
