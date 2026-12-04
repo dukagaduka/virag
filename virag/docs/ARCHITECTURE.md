@@ -7,7 +7,7 @@ with document-image tiles retrieved from a Qdrant + [doc-tiler](../../doc-tiler)
 backend, then forwarded. The client keeps talking to one OpenAI-shaped endpoint and
 opts into retrieval per request.
 
-- **Stack:** Python 3.11+, FastAPI, pydantic-settings (configuration), async `httpx2` (one pooled client per upstream, see `clients/http_service.py`), `qdrant-client` (async, over gRPC).
+- **Stack:** Python 3.14, FastAPI, pydantic-settings (configuration), async `httpx2` (one pooled client per upstream, see `clients/http_service.py`), `qdrant-client` (async, over gRPC).
 - **Backends (all external):** a retriever server (vLLM, OpenAI-compatible), the
   doc-tiler service, a Qdrant instance, the upstream VLM, and a Valkey the virag
   processes coordinate through; optionally a reranker server (vLLM).

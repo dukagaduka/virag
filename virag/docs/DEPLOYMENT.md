@@ -140,7 +140,7 @@ wrong-typed — so keep this schema in sync with the tiler.
 
 ## Image
 
-Single-stage `Dockerfile` on `python:3.11-slim`:
+Single-stage `Dockerfile` on `python:3.14-slim`:
 
 - Dependencies extracted from `pyproject.toml` with stdlib `tomllib`, so the pip layer
   caches on `pyproject.toml` alone.

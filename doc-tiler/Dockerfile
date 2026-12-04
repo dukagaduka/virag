@@ -16,9 +16,9 @@
 # any of them is a deliberate act: the next start revises the stored docs before it
 # serves (a base-only bump needs `POST /revision?force=true`; docs/DEPLOYMENT.md).
 
-# python:3.11-slim (Debian 13). Bump the digest deliberately: it moves the OS and,
+# python:3.14-slim (Debian 13). Bump the digest deliberately: it moves the OS and,
 # through the snapshot below, the fonts and system libraries too.
-ARG BASE_IMAGE=python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60
+ARG BASE_IMAGE=python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
 
 # ---------------------------------------------------------------------------

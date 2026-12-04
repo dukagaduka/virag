@@ -66,15 +66,7 @@ class GuardProxy:
     async def stop(self) -> None:
         """Close the listening socket, end the connections still open and wait for both."""
         if self._server is not None:
-            self._server.close()
-
-            try:
-                await self._server.wait_closed()
-
-            except Exception:  # pragma: no cover - shutdown races
-                pass
-
-            self._server = None
+            self._server.close()                                # no new connection from here on
 
         connections = list(self._connections)
 
@@ -82,6 +74,17 @@ class GuardProxy:
             task.cancel()
 
         await asyncio.gather(*connections, return_exceptions=True)
+
+        # Last: the server waits for its connections to be gone (since Python 3.12), and
+        # the open ones go only by being ended above.
+        if self._server is not None:
+            try:
+                await self._server.wait_closed()
+
+            except Exception:  # pragma: no cover - shutdown races
+                pass
+
+            self._server = None
 
 
     # ------------------------------------------------------------------ #

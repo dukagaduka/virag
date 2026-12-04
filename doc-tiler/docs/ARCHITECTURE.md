@@ -3,7 +3,7 @@
 The rationale the wire contract (`openapi.yaml`) can't express: how the Tiler is
 put together and why. This is the reference for anyone changing the internals.
 
-- **Stack:** Python 3.11+, FastAPI, SQLite (JSON1 + WAL + expression indexes),
+- **Stack:** Python 3.14, FastAPI, SQLite (JSON1 + WAL + expression indexes),
   Playwright (Chromium, pinned), PyMuPDF, Pillow.
 - **Deployment:** a single container, one named volume for state, one mounted config
   file for the metadata schema. See [DEPLOYMENT.md](DEPLOYMENT.md).
