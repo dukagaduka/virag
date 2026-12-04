@@ -305,6 +305,12 @@ the one process leading it (§10). Two passes:
    (`Enroller.drop`) and it is left for a re-enroll. Docs are taken one at a time, each
    under its key; one that fails stays pending for the next pass.
 
+   The pass works from a listing, and a listing ages: an enroll may take a document and
+   finish it between the listing and the pass coming to it. So `Enroller.drop` asks the
+   tiler for the document's mark again, with the document's key held, and leaves the
+   points of an enrolled document alone — the same for a revision's sync, which drops
+   through it too.
+
 **One writer.** A document's points in the serving collection are written and dropped
 only through the `Enroller`, under the document's key: by `/enroll`, by reconcile's
 second pass, and by a revision's sync after its swap. The exceptions hold no key and

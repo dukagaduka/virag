@@ -190,6 +190,29 @@ def test_a_doc_the_tiler_does_not_serve_only_loses_its_partial_points():
     assert tiler.metadata_patches == []
 
 
+def test_a_doc_enrolled_after_reconcile_listed_it_keeps_its_points():
+    """Listed pending while its enroll ran (taken after reconcile looked at the keys),
+    enrolled by the time reconcile came to it: its points are not partial any more."""
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.pending = [_doc("raced", 3, complete=False, enrolled_at=0)]   # its ingest was still rendering
+    listing = tiler.docs
+
+    async def docs(*, filters=None):
+        seen = await listing(filters=filters)
+
+        if filters:
+            tiler.pending, tiler.stored = [], [_doc("raced", 3)]        # the enroll ends right after the listing
+
+        return seen
+
+    tiler.docs = docs
+
+    asyncio.run(_reconcile(store, tiler))
+
+    assert store.deletes == [] and store.upserts == []
+    assert tiler.enrolled_calls == ["raced"]
+
+
 def test_self_heal_off_only_clears_partial_points():
     store, tiler = FakeStore(), FakeTiler()
     tiler.pending = [_doc("doc-a", 2, enrolled_at=0)]

@@ -700,6 +700,30 @@ def test_tiler_render_version_is_refused_while_the_tiler_is_not_serving():
     assert _run(tiler.render_version()) == "rv"
 
 
+@pytest.mark.parametrize("answer, enrolled", [
+    (httpx2.Response(200, json={"name": "a", "virag_enrolled_at": 1764700000}), True),
+    (httpx2.Response(200, json={"name": "a", "virag_enrolled_at": 0}), False),         # pending
+    (httpx2.Response(200, json={"name": "a"}), False),                                 # never marked
+    (httpx2.Response(404, json={"error": {"code": "DOC_NOT_FOUND"}}), False),          # not held at all
+])
+def test_tiler_enrolled_reads_the_mark_as_it_is_now(answer, enrolled):
+    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
+    seen = _mock(tiler, lambda req, n: answer)
+
+    assert _run(tiler.enrolled("doc-a")) is enrolled
+    assert [(req.method, req.url.path) for req in seen] == [("GET", "/doc/doc-a/metadata")]
+
+
+def test_tiler_enrolled_does_not_guess_when_the_tiler_cannot_answer():
+    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
+    _mock(tiler, lambda req, n: httpx2.Response(503, json={"error": {"code": "REVISION_IN_PROGRESS"}}))
+
+    with pytest.raises(ApiError) as exc:
+        _run(tiler.enrolled("doc-a"))
+
+    assert exc.value.status_code == 503
+
+
 def _schema(*fields: tuple[str, str]):
     return lambda req, n: httpx2.Response(200, json={"version": 1, "fields": [{"key": k, "type": t} for k, t in fields]})
 

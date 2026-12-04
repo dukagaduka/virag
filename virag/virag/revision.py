@@ -484,9 +484,12 @@ class RevisionManager:
     async def _sync(self, doc_ids: set[str]) -> set[str]:
         """Make the serving collection mirror the tiler for these docs, each through the
         Enroller: one the tiler holds complete and enrolled is enrolled again from its
-        stored tiles; any other — gone, incomplete, quarantined, or pending — loses its
-        points, exactly as the serving collection treats it. A doc being enrolled right
-        now is left to its enroll, which writes it whole. Returns the doc_ids that failed."""
+        stored tiles; any other — gone, incomplete or pending — loses its points, exactly
+        as the serving collection treats it. A doc being enrolled right now is left to its
+        enroll, which writes it whole. So is one an enroll finished after the listing
+        below was read: `drop` asks the tiler again and leaves an enrolled doc's points
+        alone (a quarantined one's go with the invariant pass that follows). Returns the
+        doc_ids that failed."""
         if not doc_ids:
             return set()
 

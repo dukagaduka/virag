@@ -422,6 +422,71 @@ def test_failed_batch_is_retried_and_only_the_bad_doc_fails():
 
 
 # ---------------------------------------------------------------------------
+# drop: the points of a document left unfinished
+# ---------------------------------------------------------------------------
+def test_drop_takes_the_points_of_a_pending_doc_and_of_one_the_tiler_does_not_hold():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.pending = [tiler_doc("pending", 2, enrolled_at=0)]
+    enroller = _enroller(store, tiler, batch_size=16)
+
+    async def go():
+        return [await enroller.drop("pending"), await enroller.drop("gone")]
+
+    assert asyncio.run(go()) == [True, True]
+    assert store.deletes == ["pending", "gone"]
+    assert set(store.delete_collections) == {"c__v1"}                   # the serving collection
+
+
+def test_drop_leaves_the_points_of_an_enrolled_doc():
+    """Whoever asked saw it unfinished in a listing; an enroll has finished it since."""
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [tiler_doc("enrolled", 2)]
+    enroller = _enroller(store, tiler, batch_size=16)
+
+    assert asyncio.run(enroller.drop("enrolled")) is False
+    assert store.deletes == []
+
+
+def test_drop_asks_the_tiler_with_the_document_held():
+    store, tiler = FakeStore(), FakeTiler()
+    enroller = _enroller(store, tiler, batch_size=16)
+    held = []
+
+    async def enrolled(doc_id):
+        held.append(await enroller.coordinator.holds_enroll(doc_id))
+
+        return False
+
+    tiler.enrolled = enrolled
+
+    asyncio.run(enroller.drop("doc-a"))
+
+    assert held == [True]
+    assert asyncio.run(enroller.coordinator.enrolling_now()) == {}      # and released after
+
+
+def test_drop_that_cannot_ask_the_tiler_deletes_nothing_and_releases_the_document():
+    store, tiler = FakeStore(), FakeTiler()
+    enroller = _enroller(store, tiler, batch_size=16)
+
+    async def enrolled(doc_id):
+        raise ApiError(status_code=503, message="Cannot reach the tiler")
+
+    tiler.enrolled = enrolled
+
+    async def go():
+        try:
+            await enroller.drop("doc-a")
+
+        except ApiError as e:
+            return e.status_code, await enroller.coordinator.enrolling_now()
+
+    assert asyncio.run(go()) == (503, {})
+    assert store.deletes == []
+
+
+
+# ---------------------------------------------------------------------------
 # the upload is relayed, not held
 # ---------------------------------------------------------------------------
 

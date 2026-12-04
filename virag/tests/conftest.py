@@ -355,6 +355,7 @@ class FakeTiler:
         self.metadata_patches: list[tuple] = []
         self.doc_metadata: dict[str, dict] = {}
         self.metadata_calls: list[str] = []
+        self.enrolled_calls: list[str] = []
         self.stored: list[TilerDoc] = []                       # what the tiler lists
         self.pending: list[TilerDoc] = []                      # what its pending search answers
         self.max_concurrency = 0
@@ -414,6 +415,13 @@ class FakeTiler:
     async def docs(self, *, filters=None) -> list[TilerDoc]:
         # No filters = the Qdrant ⊆ Tiler listing; filters = the pending search.
         return list(self.pending if filters else self.stored)
+
+    async def enrolled(self, doc_id: str) -> bool:
+        """As `stored` / `pending` have the document at this moment."""
+        self.enrolled_calls.append(doc_id)
+        doc = {d.doc_id: d for d in [*self.pending, *self.stored]}.get(doc_id)
+
+        return doc is not None and doc.enrolled
 
 
 class FakeVLMResponse:

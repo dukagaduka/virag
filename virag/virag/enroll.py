@@ -25,8 +25,9 @@ drops itself when its ingest ends without a commit.
 
 The Enroller is the one writer of a document's points in the serving collection:
 `/enroll` feeds it the tiler's ingest stream, reconcile's self-heal and a revision's
-sync the stream of a stored doc (`enroll_stored`), and both drop a document's points
-through it (`drop`).
+sync the stream of a stored doc (`enroll_stored`), and both drop the points of a
+document left unfinished through it (`drop`) — which never takes the points of a
+document an enroll has finished meanwhile.
 
 It also writes a revision's build (`reembed`) — a collection nobody else writes and
 nobody reads yet, so no document is taken or marked: every tile of every stored doc is
@@ -131,11 +132,22 @@ class Enroller:
         return await self.enroll(self.tiler.doc_stream(doc_id))
 
 
-    async def drop(self, doc_id: str) -> None:
-        """Drop a document's points — held like an enroll, so never under one
-        (EnrollInProgress)."""
+    async def drop(self, doc_id: str) -> bool:
+        """Drop the points of a document whose enroll is not finished — held like an
+        enroll, so never under one (EnrollInProgress).
+
+        Whoever asks read the document as unfinished some time ago, in a listing, and an
+        enroll may have finished it since: the tiler is asked again with the document
+        held, and an enrolled document keeps its points. True when they were dropped."""
         async with self.coordinator.enrolling(doc_id) as collection:
+            if await self.tiler.enrolled(doc_id):
+                log.info("drop skipped: doc_id=%s has been enrolled meanwhile", doc_id)
+
+                return False
+
             await self.store.delete_by_doc(doc_id, collection=collection)
+
+            return True
 
 
     async def reembed(self, docs: list[TilerDoc], collection: str) -> set[str]:

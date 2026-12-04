@@ -5,7 +5,8 @@ Four phases, each with its progress bar:
 
   seed     enroll `--docs` synthetic documents (PDF and PNG), so the chats have a corpus;
   load     for `--duration` seconds: `--chat` workers ask questions with RAG (half of them
-           streamed), `--enroll` workers enroll new documents and re-enroll old ones, and
+           streamed), `--enroll` workers enroll new documents and re-enroll old ones (with
+           `--reenroll-recent N` only the N newest — those a revision is still syncing), and
            every `--revision-every` seconds a revision or a rollback is started — all of it
            spread over the replicas, at once. With `--chat-rate R` the questions arrive R
            a second whether or not the earlier ones were answered, as real callers do:
@@ -541,7 +542,10 @@ class Run:
         workers at the same one, which is a 409 for one of them."""
         while time.monotonic() < deadline and not self.stopping:
             if random.random() < 0.25 and self.enrolled:
-                await self.enroll(random.randrange(self.enrolled), kind="reenroll")
+                # Any document, or — as someone correcting what they have just sent — a recent one.
+                oldest = max(0, self.enrolled - self.args.reenroll_recent) if self.args.reenroll_recent else 0
+
+                await self.enroll(random.randrange(oldest, self.enrolled), kind="reenroll")
 
             else:
                 index, self.enrolled = self.enrolled, self.enrolled + 1
@@ -799,6 +803,8 @@ def main() -> None:
     parser.add_argument("--chat", type=int, default=32, help="chat workers, each asking again once answered")
     parser.add_argument("--chat-rate", type=float, default=0, help="questions a second, answered or not, instead of --chat workers; 0 = off")
     parser.add_argument("--enroll", type=int, default=4, help="enroll workers")
+    parser.add_argument("--reenroll-recent", type=int, default=0,
+                        help="re-enroll only among this many newest documents (0 = any): the ones a revision in flight is still to sync")
     parser.add_argument("--stream-share", type=float, default=0.5, help="share of chats that are streamed")
     parser.add_argument("--long-share", type=float, default=0.02, help="share of chats whose question is too long for the retriever")
     parser.add_argument("--revision-every", type=float, default=45, help="seconds between revision / rollback starts; 0 = none")

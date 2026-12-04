@@ -413,6 +413,22 @@ class TilerClient(HttpService):
         await self.patch_metadata(doc_id, {self.ENROLLED_AT: int(time.time())})
 
 
+    async def enrolled(self, doc_id: str) -> bool:
+        """Whether an enroll has finished the document, as the tiler holds it right now —
+        not as a listing read earlier had it. False for a pending one, and for one the
+        tiler does not hold."""
+        try:
+            metadata = await self.get_metadata(doc_id)
+
+        except ApiError as e:
+            if self.unknown_doc(e):
+                return False
+
+            raise
+
+        return metadata.get(self.ENROLLED_AT, 0) > 0
+
+
     async def docs(self, *, filters: list[dict] | None = None) -> list[TilerDoc]:
         """Every document the tiler lists, or those matching the metadata `filters`."""
         docs: list[TilerDoc] = []

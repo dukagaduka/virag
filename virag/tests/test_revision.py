@@ -522,12 +522,13 @@ def test_sync_mirrors_the_tiler_for_the_given_docs():
     tiler.stored = [
         _doc("live", 1),
         _doc("pending", 1, enrolled_at=0),                              # rolled-back enroll
-        _doc("partial", 1, complete=False),
+        _doc("partial", 1, complete=False, enrolled_at=0),              # its ingest never committed
+        _doc("quarantined", 1, quarantined=True),                       # the invariant pass's to delete
         _doc("untouched", 1),
     ]
     manager = _manager(store, tiler)
 
-    failed = asyncio.run(_sync(manager, {"live", "pending", "partial", "gone"}))
+    failed = asyncio.run(_sync(manager, {"live", "pending", "partial", "quarantined", "gone"}))
 
     assert failed == set()
     assert sorted(store.deletes) == ["gone", "live", "partial", "pending"]  # all dropped first
@@ -548,6 +549,43 @@ def test_sync_leaves_a_document_being_enrolled_to_its_enroll():
     assert asyncio.run(go()) == set()                                   # busy is not failed
     assert store.deletes == ["live"]
     assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["live"]
+
+
+def test_sync_keeps_the_points_of_a_doc_enrolled_after_it_read_the_tiler():
+    """A journaled doc whose enroll was running when sync read the tiler and was over
+    when sync came to it: the points are that enroll's, whole, in the serving collection."""
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("live", 1), _doc("raced", 3, enrolled_at=0)]
+    manager = _manager(store, tiler)
+    listing = tiler.docs
+
+    async def docs(*, filters=None):
+        seen = await listing(filters=filters)
+        tiler.stored = [_doc("live", 1), _doc("raced", 3)]              # its enroll ends right after the listing
+
+        return seen
+
+    tiler.docs = docs
+
+    failed = asyncio.run(_sync(manager, {"live", "raced"}))
+
+    assert failed == set()
+    assert store.deletes == ["live"]                                    # dropped to be written again; "raced" untouched
+    assert tiler.enrolled_calls == ["raced"]
+
+
+def test_a_doc_whose_state_cannot_be_read_fails_to_sync_and_keeps_its_points():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("pending", 1, enrolled_at=0)]
+    manager = _manager(store, tiler)
+
+    async def enrolled(doc_id):
+        raise ApiError(status_code=503, message="Cannot reach the tiler")
+
+    tiler.enrolled = enrolled
+
+    assert asyncio.run(_sync(manager, {"pending"})) == {"pending"}
+    assert store.deletes == []
 
 
 def test_a_doc_that_fails_to_sync_is_reported_and_the_rest_go_on():

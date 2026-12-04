@@ -25,7 +25,9 @@ The run: seed a corpus → load (chats with RAG, half of them streamed; enrolls 
 re-enrolls; a revision or a rollback every so often) → wait for the stand to settle →
 compare Qdrant with the tiler. `--chat N` is a closed loop of N callers; `--chat-rate R`
 is R questions a second whether or not the earlier ones were answered — above what the
-stub's VLM can serve that is an overload.
+stub's VLM can serve that is an overload. `--reenroll-recent N` keeps the re-enrolls to
+the N newest documents, the ones a revision in flight has in its journal: its sync and
+the re-enrolls then meet on the same documents.
 
 The report (`python load.py --help` for every knob) ends with a `verdict`:
 

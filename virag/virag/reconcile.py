@@ -132,9 +132,10 @@ class Reconciler:
                 else:
                     # No servable tiles (the tiler doc is incomplete or quarantined), or
                     # self-heal is off: only a re-enroll restores it.
-                    await self.enroller.drop(doc_id)
-                    metrics.RECONCILE_DOCS.labels("dropped").inc()
-                    log.info("reconcile: doc_id=%s left for re-enroll", doc_id)
+                    # Unless an enroll has finished it since the listing was read.
+                    if await self.enroller.drop(doc_id):
+                        metrics.RECONCILE_DOCS.labels("dropped").inc()
+                        log.info("reconcile: doc_id=%s left for re-enroll", doc_id)
 
             except EnrollInProgress:
                 log.info("reconcile: doc_id=%s is being enrolled; left to its enroll", doc_id)
