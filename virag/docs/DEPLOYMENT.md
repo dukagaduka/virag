@@ -141,7 +141,14 @@ searched by name in the tiler's own API.
 Single-stage `Dockerfile` on `python:3.14-slim`:
 
 - Dependencies extracted from `pyproject.toml` with stdlib `tomllib`, so the pip layer
-  caches on `pyproject.toml` alone.
+  caches on `pyproject.toml` alone. `pyproject.toml` pins every package the image holds
+  at an exact version — virag's own dependencies and the ones those bring along — and
+  the build fails if anything is installed that it does not name: two builds of one
+  commit are the same image, whatever was released in between. (It is not caution for
+  its own sake: a release of `opentelemetry-api`, which only FastAPI uses, made FastAPI
+  fail every request the day it came out.) To move a version, change it there, build,
+  and run the tests and the load stand; a package the new version brings along is named
+  by the failed build.
 - Runs as an unprivileged user (uid/gid **10001**); nothing runs as root.
 - Listens on `:8080` (`uvicorn --host 0.0.0.0 --port 8080 --workers 1
   --timeout-graceful-shutdown 20`); the Compose port mapping exposes it on

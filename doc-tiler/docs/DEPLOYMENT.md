@@ -54,7 +54,7 @@ changed:
 | Base image | `BASE_IMAGE` digest in the `Dockerfile` | the digest is bumped |
 | System packages (fonts, freetype, Chromium's libraries) | the dated `snapshot.debian.org` archive the base image was built from | the base digest is bumped |
 | Playwright + `chromium-headless-shell` | the `playwright==X.Y.Z` pin in `pyproject.toml` | the pin changes |
-| Remaining Python dependencies | their pins in `pyproject.toml` | `pyproject.toml` changes |
+| Remaining Python dependencies — every package the image holds, the dependencies' own dependencies included | their exact pins in `pyproject.toml`; the build fails if anything is installed that is not pinned there | `pyproject.toml` changes |
 | Application | — | the source changes |
 
 - **Chromium is downloaded once per machine and pin** (from the Playwright CDN, with

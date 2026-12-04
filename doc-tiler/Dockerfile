@@ -136,13 +136,22 @@ b.close(); p.stop()"
 # pip-install it, so this layer is cached on pyproject.toml alone and does not
 # depend on the application source copied later. pip's download cache is a
 # BuildKit cache mount, so changing one dependency doesn't re-download the rest.
-# Playwright is already installed at the same pin, so pip leaves it alone.
+# Playwright is already installed at the same pin, so pip leaves it alone. The list
+# pins every package the image holds, the dependencies' own dependencies too (what
+# came with Playwright above is moved to its pin here); after the install the build
+# fails if anything is installed that the list does not name.
 COPY pyproject.toml .
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -c "import tomllib; \
 open('/tmp/reqs.txt','w').write(chr(10).join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" \
  && pip install --retries 10 --timeout 120 --resume-retries 10 -r /tmp/reqs.txt \
- && rm /tmp/reqs.txt
+ && rm /tmp/reqs.txt \
+ && python -c "import re, tomllib; from importlib.metadata import distributions; \
+norm = lambda name: re.sub(r'[-_.]+', '-', name).lower(); \
+project = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
+pinned = {norm(re.match(r'[A-Za-z0-9._-]+', dep).group()) for dep in project['dependencies']}; \
+loose = sorted({norm(d.metadata['Name']) for d in distributions()} - pinned - {'pip'}); \
+assert not loose, f'installed but not pinned in pyproject.toml: {loose}'"
 
 COPY --chown=${APP_UID}:${APP_GID} tiler/ ./tiler/
 COPY --chown=${APP_UID}:${APP_GID} docker/entrypoint.sh /usr/local/bin/tiler-entrypoint
@@ -185,7 +194,13 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -c "import tomllib; \
 open('/tmp/dev.txt','w').write(chr(10).join(tomllib.load(open('pyproject.toml','rb'))['project']['optional-dependencies']['dev']))" \
  && pip install --retries 10 --timeout 120 --resume-retries 10 -r /tmp/dev.txt \
- && rm /tmp/dev.txt
+ && rm /tmp/dev.txt \
+ && python -c "import re, tomllib; from importlib.metadata import distributions; \
+norm = lambda name: re.sub(r'[-_.]+', '-', name).lower(); \
+project = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
+pinned = {norm(re.match(r'[A-Za-z0-9._-]+', dep).group()) for dep in project['dependencies'] + project['optional-dependencies']['dev']}; \
+loose = sorted({norm(d.metadata['Name']) for d in distributions()} - pinned - {'pip'}); \
+assert not loose, f'installed but not pinned in pyproject.toml: {loose}'"
 COPY --chown=10001:10001 tests/ ./tests/
 # pytest config lives in pyproject.toml ([tool.pytest.ini_options]), already at /app.
 USER 10001:10001

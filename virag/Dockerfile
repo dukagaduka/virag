@@ -16,8 +16,11 @@ RUN groupadd --gid 10001 virag \
 
 WORKDIR /app
 
-# Dependencies come from pyproject.toml (hatchling build backend); the list is
-# extracted with stdlib tomllib so this layer caches on pyproject.toml alone.
+# Dependencies come from pyproject.toml (hatchling build backend), which pins every
+# package the image holds — virag's own dependencies and theirs. The list is extracted
+# with stdlib tomllib so this layer caches on pyproject.toml alone; after the install the
+# build fails if anything is installed that the list does not name, so nothing gets in
+# at whatever version was newest that day.
 # pip's download cache lives in a BuildKit cache mount — outside the image, kept
 # between builds — so changing one dependency doesn't re-download all of them.
 # pip is upgraded first for --resume-retries: on a flaky link a dropped download
@@ -27,7 +30,13 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python -c "import tomllib; open('/tmp/reqs.txt','w').write(chr(10).join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" \
  && pip install --upgrade "pip>=25.1" \
  && pip install --retries 10 --timeout 120 --resume-retries 10 -r /tmp/reqs.txt \
- && rm /tmp/reqs.txt
+ && rm /tmp/reqs.txt \
+ && python -c "import re, tomllib; from importlib.metadata import distributions; \
+norm = lambda name: re.sub(r'[-_.]+', '-', name).lower(); \
+project = tomllib.load(open('pyproject.toml', 'rb'))['project']; \
+pinned = {norm(re.match(r'[A-Za-z0-9._-]+', dep).group()) for dep in project['dependencies']}; \
+loose = sorted({norm(d.metadata['Name']) for d in distributions()} - pinned - {'pip'}); \
+assert not loose, f'installed but not pinned in pyproject.toml: {loose}'"
 
 COPY --chown=${APP_UID}:${APP_GID} virag/ ./virag/
 
