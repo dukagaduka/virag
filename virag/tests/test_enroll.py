@@ -161,6 +161,7 @@ def test_enroll_marks_pending_then_promotes(make_client):
 
     assert r.status_code == 200
     assert store.deletes == ["doc-a"]                                # cleared prior partial on start
+    assert store.completed == [(["doc-a"], "c__v1")]                 # visible to a search from here, whole
     # first patch marks pending (enrolled_at 0), last patch promotes (enrolled_at > 0)
     assert tiler.metadata_patches[0][1]["virag_enrolled_at"] == 0
     assert tiler.metadata_patches[-1][1]["virag_enrolled_at"] > 0
@@ -406,6 +407,7 @@ def test_batches_cross_document_boundaries():
     assert batches == [["a", 0], ["b", 0], ["b", 1], ["c", 0]]
     assert len(store.upserts) == 2                                      # two full batches, not three
     assert all(u["collection"] == "c__v2" for u in store.upserts)
+    assert store.completed == [(["a", "b", "c"], "c__v2")]              # marked once the pass wrote them whole
     assert tiler.metadata_patches == []                                 # a build touches no markers
 
 
@@ -419,6 +421,75 @@ def test_failed_batch_is_retried_and_only_the_bad_doc_fails():
     assert failed == {"b"}
     stored = {p["doc_id"] for u in store.upserts for p in u["payloads"]}
     assert {"a", "c"} <= stored                                         # c recovered on retry
+
+
+# ---------------------------------------------------------------------------
+# the mark: a search sees a document whole or not at all
+# ---------------------------------------------------------------------------
+def test_the_points_are_marked_after_the_last_of_them_is_written_and_before_the_promotion(make_client):
+    client, store, _, tiler = _client(make_client, n_tiles=3, batch_size=1)
+    order = []
+
+    upsert, mark, patch = store.upsert, store.mark_completed, tiler.patch_metadata
+
+    async def upserting(vectors, points, *, collection=None):
+        order.append("upsert")
+        await upsert(vectors, points, collection=collection)
+
+    async def marking(doc_ids, *, collection=None):
+        order.append("mark")
+        await mark(doc_ids, collection=collection)
+
+    async def patching(doc_id, body):
+        order.append("pending" if body["virag_enrolled_at"] == 0 else "promoted")
+        await patch(doc_id, body)
+
+    store.upsert, store.mark_completed, tiler.patch_metadata = upserting, marking, patching
+
+    assert _enroll(client).status_code == 200
+    assert order == ["pending", "upsert", "upsert", "upsert", "mark", "promoted"]
+
+
+def test_an_enroll_that_fails_marks_nothing(make_client):
+    client, store, _, tiler = _client(make_client, n_tiles=2, batch_size=1)
+    upsert = store.upsert
+
+    async def failing(vectors, points, *, collection=None):
+        if store.upserts:
+            raise ApiError(status_code=503, message="Qdrant is unavailable")
+
+        await upsert(vectors, points, collection=collection)
+
+    store.upsert = failing
+
+    assert _enroll(client).status_code == 503
+    assert store.completed == []                                        # one of two tiles written: never seen
+    assert store.deletes == ["doc-a", "doc-a"]                          # cleared at the start, rolled back at the end
+
+
+def test_an_enroll_that_cannot_mark_is_rolled_back_and_not_promoted(make_client):
+    client, store, _, tiler = _client(make_client)
+
+    async def failing(doc_ids, *, collection=None):
+        raise ApiError(status_code=503, message="Qdrant is unavailable")
+
+    store.mark_completed = failing
+
+    assert _enroll(client).status_code == 503
+    assert store.deletes == ["doc-a", "doc-a"]
+    assert all(patch["virag_enrolled_at"] == 0 for _, patch in tiler.metadata_patches)
+
+
+def test_a_build_does_not_mark_the_doc_that_failed():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.fail_tiles = {("bad", 1)}
+    docs = [tiler_doc("good", 1), tiler_doc("bad", 2)]
+
+    failed = asyncio.run(_enroller(store, tiler, batch_size=2).reembed(docs, "c__v2"))
+
+    assert failed == {"bad"}
+    assert [doc_id for doc_ids, _ in store.completed for doc_id in doc_ids] == ["good"]
+    assert {collection for _, collection in store.completed} == {"c__v2"}
 
 
 # ---------------------------------------------------------------------------

@@ -156,8 +156,10 @@ than duplicating them. A document that produces zero tiles enrolls nothing (repo
 **Streaming ingest.** Internally, `/enroll` consumes the tiler's tile stream and embeds
 and upserts tiles in batches as they arrive — it never buffers the whole document in
 memory, so arbitrarily large documents (e.g. a 920-page PDF) enroll fully without hitting
-a render timeout. The request/response contract above is unchanged. On any failure
-mid-enroll the document's partial points are rolled back out of Qdrant. A document the
+a render timeout. The request/response contract above is unchanged. A chat never finds
+a part of a document: the points are written unseen and become visible to the search all
+at once, when the last of them is in — a `200` means the whole document is searchable. On
+any failure mid-enroll the document's partial points are rolled back out of Qdrant. A document the
 tiler already held stays there, marked pending, and the next
 [reconcile](ARCHITECTURE.md) pass enrolls it again from the tiler's stored tiles; a new
 one the tiler drops itself, since its ingest never committed. Enrolling

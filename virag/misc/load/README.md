@@ -38,7 +38,7 @@ The report (`python load.py --help` for every knob) ends with a `verdict`:
 | `refusals` | a question too long for the retriever (one in `--long-share`) is answered 4xx, never "come back later" |
 | `latency` | the p95 of the last third of the run is at most `--latency-growth` × the first third's |
 | `memory` | a replica's RSS ends at most `--memory-growth` × what it was after the seed |
-| `invariant` | every Qdrant point belongs to a tiler doc; every enrolled doc has exactly its tiles as points; no doc is left pending (enroll begun, never finished) or unmarked (taken by the tiler, never by virag) |
+| `invariant` | every Qdrant point belongs to a tiler doc; every enrolled doc has exactly its tiles as points a search sees (marked completed); no doc is left pending (enroll begun, never finished) or unmarked (taken by the tiler, never by virag) |
 
 Every request carries `X-Request-ID: load-<kind>-<n>`; a failure listed in the report is
 found by it in `docker compose logs virag-a virag-b tiler`.

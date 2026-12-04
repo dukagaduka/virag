@@ -3,7 +3,8 @@
 A chat request that carries a `rag` field is augmented before it goes to the VLM:
 
   1. The query — the text of the last user message — is embedded, and the closest
-     points are found in Qdrant (`top_k`, `retriever_threshold`).
+     points are found in Qdrant (`top_k`, `retriever_threshold`) among the documents
+     written whole: one still being enrolled is not there yet.
   2. Each hit's tile is fetched from the tiler and checked against the hash it was
      embedded from. A tile that fails the check, or one the tiler refuses, is skipped;
      a tile rendered by another render_version, or a tiler that is down, fails the

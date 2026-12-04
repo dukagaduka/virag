@@ -40,7 +40,9 @@ log = logging.getLogger(__name__)
 class TilePoint:
     """A point: one tile of a document. Its payload names the tile and what it was
     embedded from — `image_hash`, the sha256 of the tile's JPEG, and the tiler's
-    `render_version`; the document's metadata stays in the tiler."""
+    `render_version`; the document's metadata stays in the tiler. The mark that makes a
+    point visible to a search is not the tile's own: the store puts it on every point of
+    a document at once (`QdrantStore.mark_completed`)."""
 
     ID_NAMESPACE: ClassVar[uuid.UUID] = uuid.uuid5(uuid.NAMESPACE_DNS, "virag.pixelrag")
 
@@ -108,8 +110,12 @@ class QdrantStore:
         grpc.StatusCode.UNAUTHENTICATED,
     )
 
-    # doc_ids per filtered delete request — one MatchAny filter instead of N requests.
-    DELETE_DOCS_CHUNK = 256
+    # The payload key of the mark every point of a document gets once the document is
+    # written whole; a search sees marked points only.
+    COMPLETED = "completed"
+
+    # doc_ids per filtered delete / mark request — one MatchAny filter instead of N requests.
+    DOCS_PER_REQUEST = 256
 
     # Points per scroll page when listing doc_ids (payload only, no vectors).
     SCROLL_PAGE = 1024
@@ -240,7 +246,8 @@ class QdrantStore:
         collection: str | None = None,
     ) -> None:
         """Write `points` with their `vectors` into the serving collection, or into
-        `collection` (a revision build). A point written again replaces itself."""
+        `collection` (a revision build). A point written again replaces itself. Written
+        without the mark: a search does not see them until `mark_completed`."""
 
         if len(vectors) != len(points):
             raise ValueError(f"{len(vectors)} vectors for {len(points)} points")
@@ -277,6 +284,30 @@ class QdrantStore:
 
 
     @_unavailable_as_503
+    async def mark_completed(
+        self,
+        doc_ids: Sequence[str],
+        *,
+        collection: str | None = None,
+    ) -> None:
+        """Mark every point of these documents completed — the last step of writing a
+        document. Until then a search does not see its points, so a document is found
+        whole or not at all. `DOCS_PER_REQUEST` doc_ids per request."""
+        chunk = self.DOCS_PER_REQUEST
+        doc_ids = list(doc_ids)
+
+        for i in range(0, len(doc_ids), chunk):
+            await self.qdrant.set_payload(
+                collection_name=collection or self.serving_name,
+                payload={self.COMPLETED: True},
+                points=Filter(
+                    must=[FieldCondition(key="doc_id", match=MatchAny(any=doc_ids[i:i + chunk]))]
+                ),
+                wait=True,
+            )
+
+
+    @_unavailable_as_503
     async def query(
         self,
         vector: Sequence[float],
@@ -284,9 +315,11 @@ class QdrantStore:
         top_k: int = 5,
         score_threshold: float | None = None
     ) -> list[Hit]:
-        """The `top_k` points nearest to `vector`. Qdrant applies `score_threshold` by the
-        collection's distance: for cosine and dot it is a floor, for euclid and manhattan a
-        ceiling."""
+        """The `top_k` points nearest to `vector` among those of documents written whole
+        (`mark_completed`): Qdrant filters while it searches, so the points of a document
+        still being written take no place among the `top_k`. It applies `score_threshold`
+        by the collection's distance: for cosine and dot it is a floor, for euclid and
+        manhattan a ceiling."""
 
         if len(vector) != self.vector_size:
             raise ValueError(f"The query vector's size is {len(vector)}, the collection's is {self.vector_size}")
@@ -294,6 +327,9 @@ class QdrantStore:
         result = await self.qdrant.query_points(
             collection_name=self.serving_name,
             query=vector, # type: ignore
+            query_filter=Filter(
+                must=[FieldCondition(key=self.COMPLETED, match=MatchValue(value=True))]
+            ),
             limit=top_k,
             score_threshold=score_threshold,
             with_payload=True,
@@ -327,8 +363,8 @@ class QdrantStore:
         *,
         collection: str | None = None,
     ) -> None:
-        """Delete every point of many documents, `DELETE_DOCS_CHUNK` doc_ids per request."""
-        chunk = self.DELETE_DOCS_CHUNK
+        """Delete every point of many documents, `DOCS_PER_REQUEST` doc_ids per request."""
+        chunk = self.DOCS_PER_REQUEST
         doc_ids = list(doc_ids)
 
         for i in range(0, len(doc_ids), chunk):
@@ -572,6 +608,13 @@ class QdrantStore:
             collection_name=name,
             field_name="doc_id",
             field_schema=PayloadSchemaType.KEYWORD,
+        )
+
+        # Every search filters on the mark.
+        await self.qdrant.create_payload_index(
+            collection_name=name,
+            field_name=self.COMPLETED,
+            field_schema=PayloadSchemaType.BOOL,
         )
 
 

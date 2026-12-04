@@ -10,8 +10,11 @@ The Enroller consumes a tile stream of the tiler — `Begin`, a `Tile` per tile,
      earlier points are dropped. A crash from here leaves a clean, detectable
      state that reconcile finishes or rolls back.
   3. Tiles are embedded and upserted batch by batch, into the collection the serving
-     alias resolved to when the document was taken.
-  4. `Committed` promotes the document (`TilerClient.mark_enrolled`).
+     alias resolved to when the document was taken. A search does not see these points
+     yet.
+  4. `Committed` ends the write: the document's points are marked completed, all at
+     once (`QdrantStore.mark_completed`) — from here a search finds the document, whole
+     — and the document is promoted (`TilerClient.mark_enrolled`).
 
 A document whose ingest fails right after `Begin` may be gone from the tiler before it
 is marked pending; the enroll then ends with what the stream failed with, not with the
@@ -192,6 +195,9 @@ class Enroller:
 
                     enrolled, committed = await self._write(begin, events, collection)
 
+                    # Only now does a search see the document, and it sees it whole.
+                    await self.store.mark_completed([doc_id], collection=collection)
+
                     # Promote: the enroll is durable end-to-end — clear pending.
                     await self.tiler.mark_enrolled(doc_id)
 
@@ -297,7 +303,8 @@ class Enroller:
         ids included.
 
         A failed batch fails every doc it touched (their later tiles are skipped).
-        `per_doc` keeps batches within one document (the retry pass).
+        `per_doc` keeps batches within one document (the retry pass). The docs the pass
+        wrote whole are marked completed at its end; a failed one stays unmarked.
         """
         by_id = {doc.doc_id: doc for doc in docs}
         failed: set[str] = set()
@@ -348,5 +355,7 @@ class Enroller:
             for batch in batches:
                 await slots.acquire()
                 group.create_task(run(batch))
+
+        await self.store.mark_completed([doc_id for doc_id in by_id if doc_id not in failed], collection=collection)
 
         return failed

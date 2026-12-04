@@ -55,9 +55,13 @@ When RAG is on, `Rag.augment` (`rag.py`) runs before the upstream call:
    text parts of multimodal content. No user text → `422` (RAG was asked for but there
    is nothing to retrieve on).
 2. **Embed.** One text embedding via the retriever client (`embed_texts`).
-3. **Search.** Qdrant top-`K` (`top_k`); a `retriever_threshold` goes into the same
-   query as Qdrant's `score_threshold`, so Qdrant applies it by the collection's
-   distance (a floor for `Cosine`/`Dot`, a ceiling for `Euclid`/`Manhattan`).
+3. **Search.** Qdrant top-`K` (`top_k`) among the points marked `completed` — the
+   points of documents written whole. The filter is part of the search, not a pass over
+   its result: the points of a document still being enrolled take no place among the
+   `K`, so the result is not silently shorter because of them. A `retriever_threshold`
+   goes into the same query as Qdrant's `score_threshold`, so Qdrant applies it by the
+   collection's distance (a floor for `Cosine`/`Dot`, a ceiling for
+   `Euclid`/`Manhattan`).
 4. **Fetch tiles.** For each hit, call doc-tiler `GET /doc/{doc_id}/tiles/{tile_num}`
    (concurrently) and base64-encode the JPEG. A tile the tiler refuses (`404`, `410`,
    its own hash `409`, …) is logged and **skipped**, not fatal. A tiler that is
@@ -171,7 +175,10 @@ which has to cover the upstream's longest silence.
   collections (`ensure_collection` at startup). A point is a `TilePoint` — one tile of a
   document: its deterministic id and its payload (`doc_id`, `tile_num`, `image_hash`,
   `render_version`) are described there and nowhere else. `upsert` takes points
-  (byte-budget sub-batching), `query` returns `Hit`s (a point and its score),
+  (byte-budget sub-batching) and writes them without the `completed` mark;
+  `mark_completed` puts it on every point of a document at once, by a filter, when the
+  document is written whole; `query` searches the marked points only and returns `Hit`s
+  (a point and its score),
   `delete_by_doc` / `doc_ids` (reconcile), the revision blue-green swap
   (`create_revision_collection` / `swap_alias` / `rollback_alias`), and collection-level
   metadata (used by the binding). The alias is never cached: `resolve()` reads the
@@ -245,6 +252,13 @@ documents enroll fully.
 
 - **Deterministic point ids.** A point's id (`TilePoint.id`) is
   `uuid5(namespace, "{doc_id}:{tile_num}")`, so re-enrolling a document overwrites its own points in place rather than duplicating.
+- **Whole or not at all.** The batches are written without the `completed` mark, and a
+  search sees marked points only. When the tiler's `Committed` has come and the last
+  batch is in, the enroll marks every point of the document in one filtered update
+  (`QdrantStore.mark_completed`): from that moment a chat finds the document, all of
+  it. An enroll that breaks anywhere before leaves nothing a search could see. A
+  revision's build marks its documents the same way, each pass at its end; a document
+  that failed stays unmarked.
 - **Byte-budget batching.** `QdrantStore.upsert` splits into sub-batches so no single
   request exceeds Qdrant's request limit: `QDRANT_CHUNK_SIZE` (per-request budget in MB)
   and `QDRANT_MAX_BATCH_CHUNKS` (hard cap on points per request).
@@ -324,6 +338,7 @@ collection: every `(doc_id, tile_num)` of the docs is cut into batches of
 concurrently (bulk, capped by `TILER_MAX_CONCURRENCY`), embeds them in one bulk retriever
 call and upserts once; a window of batches derived from the tiler cap stays in flight. A
 failed batch fails the docs it touched; they are retried once in per-document batches.
+The docs a pass wrote whole are marked `completed` at its end.
 
 **Revision** (`virag/revision.py`, `POST /revision`) is a background full re-embed with a
 blue-green swap: take the job (`revision:on`, one across the cluster, §10); refuse while

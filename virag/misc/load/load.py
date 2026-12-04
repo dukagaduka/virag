@@ -31,7 +31,7 @@ What the report judges (`verdict`; `--gate` turns a failed one into exit code 1)
   latency    the p95 of the last third of the run is not far above the first third's;
   memory     a replica's RSS at the end is not far above what it was after the seed;
   invariant  every point in Qdrant belongs to a tiler doc; every enrolled doc has exactly
-             its tiles as points; no doc is left pending (its enroll begun and never
+             its tiles as points a search sees (marked completed); no doc is left pending (its enroll begun and never
              finished) or unmarked (taken by the tiler, never by virag).
 
 Every request carries `X-Request-ID: load-<kind>-<n>`: a failure in the report can be
@@ -327,20 +327,22 @@ class Stand:
                 return docs
 
 
-    async def points_per_doc(self) -> Counter:
-        """How many points Qdrant holds of each document, in the serving collection."""
-        counts, offset = Counter(), None
+    async def points_per_doc(self) -> tuple[Counter, Counter]:
+        """How many points Qdrant holds of each document in the serving collection, and
+        how many of them a search sees (marked completed)."""
+        held, seen, offset = Counter(), Counter(), None
 
         while True:
-            body = {"limit": 2000, "with_payload": ["doc_id"], "with_vector": False, **({"offset": offset} if offset else {})}
+            body = {"limit": 2000, "with_payload": ["doc_id", "completed"], "with_vector": False, **({"offset": offset} if offset else {})}
             url = f"{self.qdrant}/collections/{self.collection}/points/scroll"
             result = (await self.http.post(url, json=body, headers=QDRANT)).json()["result"]
 
-            counts.update(point["payload"]["doc_id"] for point in result["points"])
+            held.update(point["payload"]["doc_id"] for point in result["points"])
+            seen.update(point["payload"]["doc_id"] for point in result["points"] if point["payload"].get("completed") is True)
 
             offset = result.get("next_page_offset")
             if offset is None:
-                return counts
+                return held, seen
 
 
     async def job(self) -> dict:
@@ -495,16 +497,18 @@ class Run:
     async def verify(self) -> dict:
         """Qdrant against the tiler."""
         docs = await self.stand.tiler_docs()
-        points = await self.stand.points_per_doc()
+        points, seen = await self.stand.points_per_doc()
 
         marker = self.marker
         enrolled = {doc_id: doc for doc_id, doc in docs.items() if (marker(doc) or 0) > 0 and doc["complete"] and not doc.get("quarantined")}
-        wrong = {doc_id: [points.get(doc_id, 0), doc["tile_count"]] for doc_id, doc in enrolled.items() if points.get(doc_id, 0) != doc["tile_count"]}
+        # What a search sees of an enrolled document must be all of it.
+        wrong = {doc_id: [seen.get(doc_id, 0), doc["tile_count"]] for doc_id, doc in enrolled.items() if seen.get(doc_id, 0) != doc["tile_count"]}
 
         return {
             "tiler_docs": len(docs),
             "qdrant_docs": len(points),
             "qdrant_points": sum(points.values()),
+            "qdrant_points_a_search_sees": sum(seen.values()),
             "points_without_a_tiler_doc": sorted(set(points) - set(docs))[:20],
             "pending_docs": sorted(doc_id for doc_id, doc in docs.items() if marker(doc) == 0)[:20],
             "unmarked_docs": sorted(doc_id for doc_id, doc in docs.items() if marker(doc) is None)[:20],

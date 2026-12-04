@@ -107,6 +107,7 @@ class FakeStore:
         self._doc_ids: set[str] = set()
         self.deletes: list[str] = []
         self.delete_collections: list[str | None] = []
+        self.completed: list[tuple[list[str], str | None]] = []  # (doc_ids, collection) per mark
         self.physical_name = "c__v1"                          # where the fake alias points
         self.previous_name: str | None = None
         self.dropped: list[str] = []
@@ -126,6 +127,9 @@ class FakeStore:
             "ids": [point.id for point in points],
             "collection": collection,
         })
+
+    async def mark_completed(self, doc_ids, *, collection=None) -> None:
+        self.completed.append((list(doc_ids), collection))
 
     async def ensure_collection(self):
         pass

@@ -84,7 +84,49 @@ def test_upsert_writes_the_points_ids_and_payloads_in_chunks(monkeypatch):
 
     assert [(call["collection_name"], call["wait"]) for call in calls] == [("c__v2", True)] * 2
     assert [call["points"].ids for call in calls] == [[points[0].id, points[1].id], [points[2].id]]
+    # No mark yet: a search does not see a point until its whole document is written.
     assert calls[1]["points"].payloads == [{"doc_id": "d", "tile_num": 2, "image_hash": "h2", "render_version": "rv"}]
+
+
+def test_mark_completed_marks_every_point_of_the_docs_by_filter(monkeypatch):
+    store = _store()
+    monkeypatch.setattr(QdrantStore, "DOCS_PER_REQUEST", 2)
+    calls = []
+
+    async def set_payload(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(store.qdrant, "set_payload", set_payload)
+
+    asyncio.run(store.mark_completed(["a", "b", "c"], collection="c__v2"))
+
+    assert [(call["collection_name"], call["payload"], call["wait"]) for call in calls] == [("c__v2", {"completed": True}, True)] * 2
+    assert [(call["points"].must[0].key, call["points"].must[0].match.any) for call in calls] == [("doc_id", ["a", "b"]), ("doc_id", ["c"])]
+
+
+def test_mark_completed_of_no_docs_asks_nothing(monkeypatch):
+    store = _store()
+
+    async def set_payload(**kwargs):
+        raise AssertionError("nothing to mark")
+
+    monkeypatch.setattr(store.qdrant, "set_payload", set_payload)
+
+    asyncio.run(store.mark_completed([]))
+
+
+def test_a_new_collection_is_indexed_by_doc_id_and_by_the_mark(monkeypatch):
+    store = _store()
+    calls = []
+
+    async def create_payload_index(**kwargs):
+        calls.append((kwargs["collection_name"], kwargs["field_name"], str(kwargs["field_schema"].value)))
+
+    monkeypatch.setattr(store.qdrant, "create_payload_index", create_payload_index)
+
+    asyncio.run(store._ensure_indexes("c__v2"))
+
+    assert calls == [("c__v2", "doc_id", "keyword"), ("c__v2", "completed", "bool")]
 
 
 def test_the_retrievers_vectors_must_fit_the_collection():
@@ -155,6 +197,10 @@ def test_query_hands_top_k_and_threshold_to_qdrant(monkeypatch):
     hits = asyncio.run(store.query([0.0] * 4, top_k=3, score_threshold=0.25))
 
     assert calls[0]["limit"] == 3 and calls[0]["score_threshold"] == 0.25
+
+    # Filtered while searching, not after: the top_k are taken among the marked points.
+    condition = calls[0]["query_filter"].must[0]
+    assert (condition.key, condition.match.value) == ("completed", True)
     assert hits == [Hit(TilePoint("d", 2, "h", "rv"), 0.7), Hit(TilePoint("old", 0, None, ""), 0.6)]
 
 
