@@ -94,10 +94,17 @@ class FakeBinding:
     def __init__(self, fits: bool = True, signature: str = "sig-1"):
         self.retriever_fits = fits
         self.signature = signature
+        self.refusal: str | None = None                       # what `check` answers: why a pass may touch nothing
+        self.checked: list[str | None] = []                   # the collections `check` was asked of
 
     async def require_retriever(self) -> None:
         if not self.retriever_fits:
             raise ApiError(status_code=409, message="the collection was built by another retriever", code=self.RETRIEVER_MISMATCH)
+
+    async def check(self, *, collection=None) -> str | None:
+        self.checked.append(collection)
+
+        return self.refusal
 
     def stamp(self) -> dict:
         return {"retriever_signature": self.signature, "retriever_model": "retriever-model"}
@@ -131,7 +138,8 @@ class FakeStore:
         self.upserts: list[dict] = []
         self.metadata: dict | None = None                     # the serving collection's
         self.collection_metadata: dict[str, dict] = {}        # every other collection's
-        self._doc_ids: set[str] = set()
+        # collection → doc_id → [points a search sees, points nobody marked yet]
+        self.held: dict[str, dict[str, list[int]]] = {}
         self.deletes: list[str] = []
         self.delete_collections: list[str | None] = []
         self.completed: list[tuple[list[str], str | None]] = []  # (doc_ids, collection) per mark
@@ -147,6 +155,17 @@ class FakeStore:
 
         return hits[:top_k]
 
+    def _docs(self, collection) -> dict[str, list[int]]:
+        return self.held.setdefault(collection or self.physical_name, {})
+
+    def hold(self, doc_id: str, completed: int = 1, *, unmarked: int = 0, collection=None) -> None:
+        """Test helper: the collection holds this many points of the document."""
+        self._docs(collection)[doc_id] = [completed, unmarked]
+
+    def indexed(self, collection=None) -> dict[str, int]:
+        """Test helper: doc_id → points a search sees, for the documents that have any."""
+        return {doc_id: seen for doc_id, (seen, _) in sorted(self._docs(collection).items()) if seen}
+
     async def upsert(self, vectors, points, *, collection=None):
         self.upserts.append({
             "vectors": vectors,
@@ -155,8 +174,22 @@ class FakeStore:
             "collection": collection,
         })
 
+        for point in points:                                  # written unseen
+            self._docs(collection).setdefault(point.doc_id, [0, 0])[1] += 1
+
     async def mark_completed(self, doc_ids, *, collection=None) -> None:
         self.completed.append((list(doc_ids), collection))
+
+        for doc_id in doc_ids:
+            if doc_id in self._docs(collection):
+                seen, unmarked = self._docs(collection)[doc_id]
+                self._docs(collection)[doc_id] = [seen + unmarked, 0]
+
+    async def completed_points(self, *, doc_ids=None, collection=None) -> dict[str, int]:
+        return {
+            doc_id: seen for doc_id, (seen, _) in self._docs(collection).items()
+            if doc_ids is None or doc_id in doc_ids
+        }
 
     async def ensure_collection(self):
         pass
@@ -189,9 +222,6 @@ class FakeStore:
         self.previous_name = self.physical_name
         self._serve(new_physical)
 
-    async def retired_at(self, physical: str) -> int:
-        return int((await self.get_collection_metadata(collection=physical)).get("retired_at") or 0)
-
     async def rollback_alias(self, restored: str) -> None:
         self._serve(restored)
         self.previous_name = None
@@ -210,14 +240,11 @@ class FakeStore:
     async def delete_by_doc(self, doc_id: str, *, collection=None) -> None:
         self.deletes.append(doc_id)
         self.delete_collections.append(collection)
-        self._doc_ids.discard(doc_id)
+        self._docs(collection).pop(doc_id, None)
 
     async def delete_by_docs(self, doc_ids, *, collection=None) -> None:
         for doc_id in doc_ids:
             await self.delete_by_doc(doc_id, collection=collection)
-
-    async def doc_ids(self, *, collection=None) -> set[str]:
-        return set(self._doc_ids)
 
     async def close(self):
         pass
@@ -230,7 +257,6 @@ class FakeValkey:
 
     def __init__(self):
         self.values: dict[str, tuple[Any, float | None]] = {}  # name -> (value, expires_at)
-        self.sets: dict[str, set[str]] = {}
         self.down = False
 
     def _check(self) -> None:
@@ -287,7 +313,7 @@ class FakeValkey:
 
     async def exists(self, name) -> bool:
         self._check()
-        return self._value(name) is not None or bool(self.sets.get(name))
+        return self._value(name) is not None
 
     async def exists_each(self, names) -> list[bool]:
         return [await self.exists(name) for name in names]
@@ -303,7 +329,6 @@ class FakeValkey:
         self._check()
         for name in names:
             self.values.pop(name, None)
-            self.sets.pop(name, None)
 
     async def delete_ifeq(self, name, expected) -> bool:
         self._check()
@@ -312,14 +337,6 @@ class FakeValkey:
         del self.values[name]
         return True
 
-    async def sadd(self, name, *members) -> None:
-        self._check()
-        if members:
-            self.sets.setdefault(name, set()).update(members)
-
-    async def smembers(self, name) -> set[str]:
-        self._check()
-        return set(self.sets.get(name, ()))
 
     async def close(self) -> None:
         pass
@@ -362,33 +379,26 @@ class TileResult:
 
 class FakeTiler:
 
-    """In-memory TilerClient. What virag keeps in the tiler — the enroll marker, the
-    render_version it may build from — goes through the real client's methods, over the
-    fake's `patch_metadata`, `docs` and `get_info`."""
+    """In-memory TilerClient: `stored` is what it lists, `get_tile` serves the tiles of
+    any document, `ingest_stream` streams `result`. The render_version virag may build
+    from goes through the real client's method, over the fake's `get_info`."""
 
-    ENROLLED_AT = TilerClient.ENROLLED_AT
     RENDER_VERSION_MISMATCH = TilerClient.RENDER_VERSION_MISMATCH
     unavailable = staticmethod(TilerClient.unavailable)
     unknown_doc = staticmethod(TilerClient.unknown_doc)
     rejects_us = staticmethod(TilerClient.rejects_us)
 
-    mark_pending = TilerClient.mark_pending
-    mark_enrolled = TilerClient.mark_enrolled
-    pending_docs = TilerClient.pending_docs
     render_version = TilerClient.render_version
 
     def __init__(self, result: TileResult | None = None, info: dict | None = None):
         self._result = result
         self._info = info or {"volume_id": "vol-test", "render_version": "rv-test"}
         self.get_tile_calls: list[tuple] = []
-        self.doc_stream_calls: list[str] = []
         self.uploads: list[dict] = []                          # ingest forms relayed in full
         self.metadata_patches: list[tuple] = []
         self.doc_metadata: dict[str, dict] = {}
         self.metadata_calls: list[str] = []
-        self.enrolled_calls: list[str] = []
         self.stored: list[TilerDoc] = []                       # what the tiler lists
-        self.pending: list[TilerDoc] = []                      # what its pending search answers
         self.max_concurrency = 0
         self.fail_tiles: set[tuple] = set()
 
@@ -406,22 +416,6 @@ class FakeTiler:
         for t in res.tiles:
             yield TileEvent(tile_num=t.tile_num, width=t.width, height=t.height, image_hash=t.image_hash, data=t.data)
         yield Committed(**identity, height=res.height, tile_count=res.tile_count, result="rendered")
-
-    async def doc_stream(self, doc_id):
-        """A stored doc (one of `stored` / `pending`) as its ingest's events; a tile in
-        `fail_tiles` breaks the stream there."""
-        self.doc_stream_calls.append(doc_id)
-        doc = {d.doc_id: d for d in [*self.stored, *self.pending]}[doc_id]
-        identity = {"doc_id": doc_id, "doc_type": doc.doc_type, "source_url": None,
-                    "render_version": self._info["render_version"]}
-
-        yield Begin(**identity)
-        for n in range(doc.tile_count):
-            if (doc_id, n) in self.fail_tiles:
-                raise RuntimeError(f"tile {doc_id}:{n} unavailable")
-            yield TileEvent(tile_num=n, width=875, height=1024, image_hash=tile_hash(doc_id, n),
-                            data=base64.b64encode(tile_bytes(doc_id, n)).decode("ascii"))
-        yield Committed(**identity, height=doc.tile_count * 1024, tile_count=doc.tile_count, result="idempotent")
 
     async def get_tile(self, doc_id, tile_num, *, render_version=None, bulk=False) -> bytes:
         self.get_tile_calls.append((doc_id, tile_num))
@@ -443,16 +437,8 @@ class FakeTiler:
     async def patch_metadata(self, doc_id: str, patch: dict) -> None:
         self.metadata_patches.append((doc_id, patch))
 
-    async def docs(self, *, filters=None) -> list[TilerDoc]:
-        # No filters = the Qdrant ⊆ Tiler listing; filters = the pending search.
-        return list(self.pending if filters else self.stored)
-
-    async def enrolled(self, doc_id: str) -> bool:
-        """As `stored` / `pending` have the document at this moment."""
-        self.enrolled_calls.append(doc_id)
-        doc = {d.doc_id: d for d in [*self.pending, *self.stored]}.get(doc_id)
-
-        return doc is not None and doc.enrolled
+    async def docs(self) -> list[TilerDoc]:
+        return list(self.stored)
 
 
 class FakeVLMResponse:
@@ -539,7 +525,7 @@ def make_settings(**overrides) -> Settings:
             connect_timeout_sec=10, max_connections=100, max_concurrency=0, max_retries=0,
         ),
         enroll_settings=overrides.pop("enroll_settings", EnrollSettings(batch_size=16)),
-        reconcile_settings=ReconcileSettings(self_heal=True, interval_sec=0),
+        reconcile_settings=ReconcileSettings(interval_sec=0),
     )
 
 
@@ -594,12 +580,12 @@ def make_client():
     return _make
 
 
-def tiler_doc(doc_id, tile_count=1, *, complete=True, quarantined=False, enrolled_at=1) -> TilerDoc:
+def tiler_doc(doc_id, tile_count=1, *, complete=True, quarantined=False) -> TilerDoc:
     """A document as FakeTiler lists it."""
     return TilerDoc(
         doc_id=doc_id, doc_type="PDF", tile_count=tile_count, render_version="rv",
         complete=complete, quarantined=quarantined,
-        metadata={"name": doc_id, "virag_enrolled_at": enrolled_at},
+        metadata={"name": doc_id},
     )
 
 

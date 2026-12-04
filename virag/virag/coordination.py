@@ -14,11 +14,12 @@ Keys (under VALKEY_PREFIX):
 
   procs:<token>       the lease: {host, pid, started_at}, TTL VIRAG_PROCESS_TTL_SEC
   enroll:<doc_id>     held by the process writing this document's points
-  revision:on         held by the process running a revision or rollback; while it
-                      exists, enrolls journal their doc_ids
+  revision:on         held by the process running a revision or rollback
   reconcile:on        held by the reconcile leader
   revision:status     the job status, with its owner
-  revision:journal    doc_ids enrolled while the job ran
+
+Nothing here is the record of anything: what is indexed is read from Qdrant, what there
+is to index from the tiler. Losing every key loses no work, only who was doing it.
 
 Collections are not coordinated here: Qdrant's serving alias is the one atomic pointer
 to the serving collection, and it is resolved afresh wherever it matters.
@@ -47,7 +48,6 @@ log = logging.getLogger("virag.coordination")
 
 REVISION_ON      = "revision:on"
 REVISION_STATUS  = "revision:status"
-REVISION_JOURNAL = "revision:journal"
 RECONCILE_ON     = "reconcile:on"
 
 
@@ -138,18 +138,14 @@ class Coordinator:
         alias resolves to now, so every write and the rollback delete go there and the
         document lands in one collection whole.
 
-        The document is held before the alias is resolved, and journaled while a job
-        runs: an enroll that still lands in the collection a revision replaces is in
-        its journal, and drain waits for it."""
+        The document is held before the alias is resolved: an enroll that still lands in
+        the collection a revision replaces is one drain waits for."""
         name = self._enroll_key(doc_id)
 
         if await self._take(name) is not None:
             raise EnrollInProgress(doc_id)
 
         try:
-            if await self.valkey.exists(REVISION_ON):
-                await self.valkey.sadd(REVISION_JOURNAL, doc_id)
-
             yield await self.store.serving_physical()
 
         finally:
@@ -158,6 +154,30 @@ class Coordinator:
 
             except ApiError as e:  # never mask the write's own outcome
                 log.error("enroll: cannot release doc_id=%s (%s); it is held until this process ends", doc_id, e.message)
+
+
+    @asynccontextmanager
+    async def holding(self, doc_ids: Iterable[str]):
+        """Hold many documents at once, as `enrolling` holds one: for a reconcile pass,
+        which writes or deletes the points of a whole batch of them. Yields the ones it
+        took; a document a live process holds — its enroll is running — is left out, and
+        is that enroll's to finish."""
+        taken: set[str] = set()
+
+        try:
+            for doc_id in doc_ids:
+                if await self._take(self._enroll_key(doc_id)) is None:
+                    taken.add(doc_id)
+
+            yield taken
+
+        finally:
+            for doc_id in taken:
+                try:
+                    await self._release(self._enroll_key(doc_id))
+
+                except ApiError as e:  # never mask the pass's own outcome
+                    log.error("reconcile: cannot release doc_id=%s (%s); it is held until this process ends", doc_id, e.message)
 
 
     async def holds_enroll(self, doc_id: str) -> bool:
@@ -218,24 +238,8 @@ class Coordinator:
 
 
     async def release_revision(self) -> None:
-        """Release `revision:on` if this process still holds it. The journal stays: the
-        next job starts its own."""
+        """Release `revision:on` if this process still holds it."""
         await self._release(REVISION_ON)
-
-
-    async def start_journal(self) -> None:
-        """Start the job's journal: drop the last one, then record every document being
-        enrolled. Enrolls starting from now journal themselves — `revision:on` is set
-        before this snapshot and an enroll holds its document before checking it, so
-        each is in one or the other. One that finished before the snapshot finished
-        before the job read the tiler, so the job sees its result."""
-        await self.valkey.delete(REVISION_JOURNAL)
-        await self.valkey.sadd(REVISION_JOURNAL, *await self.enrolling_now())
-
-
-    async def journal(self) -> set[str]:
-        """Every doc_id journaled since `start_journal`."""
-        return await self.valkey.smembers(REVISION_JOURNAL)
 
 
     async def set_status(self, status: dict) -> None:

@@ -175,9 +175,9 @@ async def lifespan(app: FastAPI):
         stack.push_async_callback(cancel, heartbeat_task)
 
         enroller = Enroller(store, coordinator, tiler, retriever, settings.enroll_settings)
-        reconciler = Reconciler(store, coordinator, tiler, enroller, binding, settings.reconcile_settings)
+        reconciler = Reconciler(store, coordinator, tiler, enroller, binding)
 
-        revision = RevisionManager(store, coordinator, tiler, enroller, reconciler, binding, settings.revision_settings)
+        revision = RevisionManager(store, coordinator, tiler, reconciler, binding, settings.revision_settings)
 
         rag = Rag(
             store,
@@ -191,9 +191,9 @@ async def lifespan(app: FastAPI):
         stack.push_async_callback(revision.close)
 
         async def upkeep() -> None:
-            """What a process repairs at startup and then on the reconcile interval: a
-            job left after its alias move, then the enrolls (in the process leading
-            reconcile)."""
+            """What a process does at startup and then on the reconcile interval: finish a
+            job left after its alias move, then bring the serving collection to what the
+            tiler holds (in the process leading reconcile)."""
             with RequestId.scope("upkeep"):
                 await revision.resume_orphaned()
                 await reconciler.run()

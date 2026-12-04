@@ -65,7 +65,7 @@ def test_rag_injects_tiles(make_client):
 
 def test_rag_sources_in_json(make_client):
     tiler = FakeTiler()
-    tiler.doc_metadata = {"doc-a": {"name": "Doc A", "virag_enrolled_at": 5}}
+    tiler.doc_metadata = {"doc-a": {"name": "Doc A"}}
     client = make_client(vlm=FakeVLM(), store=_rag_store(), retriever=FakeRetriever(), tiler=tiler)
 
     r = client.post("/v1/chat/completions", json={

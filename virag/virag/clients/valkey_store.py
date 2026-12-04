@@ -195,19 +195,5 @@ class ValkeyStore:
         return bool(await self.redis.execute_command("DELIFEQ", self._key(name), expected))
 
 
-    # ------------------------------------------------------------------ #
-    # sets
-    # ------------------------------------------------------------------ #
-    @_unavailable_as_503
-    async def sadd(self, name: str, *members: str) -> None:
-        if members:
-            await self.redis.sadd(self._key(name), *members)
-
-
-    @_unavailable_as_503
-    async def smembers(self, name: str) -> set[str]:
-        return set(await self.redis.smembers(self._key(name)))
-
-
     async def close(self) -> None:
         await self.redis.aclose()

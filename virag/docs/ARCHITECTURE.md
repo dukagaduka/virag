@@ -153,21 +153,18 @@ which has to cover the upstream's longest silence.
   supports it, otherwise one per request (`RETRIEVER_IMAGE_BATCHING`). All batches of a
   call fire concurrently; a batch the upstream rejects on content (`400`/`413`/`422`) is
   retried once as single-item requests, while transient failures retry the batch as-is.
-  *Bulk* calls (enroll, self-heal, revision) are capped by `RETRIEVER_MAX_CONCURRENCY`
+  *Bulk* calls (enroll, reconcile, revision) are capped by `RETRIEVER_MAX_CONCURRENCY`
   and may carry a vLLM `priority`; chat queries bypass both, so an ingest never queues a
   user's query. `check_connection()` also learns the vector size (checked against
   `QDRANT_VECTOR_SIZE`), resolves image batching and verifies the bulk priority.
 - **`TilerClient`** — doc-tiler client, and everything virag knows about the tiler.
-  `ingest_stream()` (the ingest `/enroll` consumes) and `doc_stream()` (the same stream
-  of a stored doc: self-heal, a revision's sync) yield typed events — `Begin`, a `Tile`
-  per tile, `Committed`; an `error` event the tiler ends a stream with is raised (502).
-  `docs()` lists the tiler's documents as `TilerDoc` (`embeddable`, `enrolled`,
-  `enrolled_at`); `pending_docs()`, `mark_pending()` and `mark_enrolled()` are the
-  enroll marker (`virag_enrolled_at`), which nothing else reads or writes.
-  `render_version()` is the one a revision may build from (409 while the tiler is not
-  serving); `get_tile()`, `get_info()` (for binding), `get_metadata()` (document
-  names). `check_connection()` also proves `TILER_API_KEY` and that the
-  metadata schema declares the fields virag depends on (`check_schema()`).
+  `ingest_stream()` (the ingest `/enroll` consumes) yields typed events — `Begin`, a
+  `Tile` per tile, `Committed`; an `error` event the tiler ends a stream with is raised
+  (502). `docs()` lists the tiler's documents as `TilerDoc` (`embeddable`: complete and
+  not quarantined). `render_version()` is the one a revision may build from (409 while
+  the tiler is not serving); `get_tile()`, `get_info()` (for binding), `get_metadata()`
+  / `patch_metadata()` (document names). `check_connection()` also proves
+  `TILER_API_KEY`. virag keeps nothing of its own in the tiler.
 - **`QdrantStore`** — speaks **gRPC** to Qdrant: one multiplexed HTTP/2 channel (no pool
   of idle HTTP/1.1 connections to race the server's keep-alive), retries done by the
   channel's service config (`UNAVAILABLE`, idempotent methods only), an unreachable
@@ -219,16 +216,11 @@ which has to cover the upstream's longest silence.
   `RETRIEVER_SIGNATURE_THRESHOLD` (0.01) it is the same retriever. Farther, it is
   another one — another model, another image size or pooling, another prompt — and its
   vectors do not compare with the stored ones: startup goes on and logs it, `/enroll`
-  and a chat with RAG answer `409 RETRIEVER_MISMATCH`, reconcile finishes no abandoned
-  enroll, a rollback to such a collection is refused. `POST /revision` is the remedy:
+  and a chat with RAG answer `409 RETRIEVER_MISMATCH`, a reconcile pass touches nothing,
+  a rollback to such a collection is refused. `POST /revision` is the remedy:
   the build is stamped with the signature of the retriever that made it. A process
   that was refusing looks at the collection again on every refused request, so it goes
   on by itself once the collection is rebuilt, here or in another process.
-- **Metadata-schema guard** (`TilerClient.check_schema`, part of the tiler's
-  dependency check) — reconcile searches the tiler's indexed metadata, so the tiler
-  must declare the two fields virag depends on: `name` (text), `virag_enrolled_at`
-  (number). A missing or wrong-typed field is **fatal** — the tiler is misconfigured.
-  See §9.
 - **Lease** — the process takes its lease in Valkey and starts the heartbeat that
   renews it (§10).
 - **Upkeep** — before serving, a process finishes a revision / rollback job left after
@@ -280,34 +272,34 @@ documents enroll fully.
 - **Byte-budget batching.** `QdrantStore.upsert` splits into sub-batches so no single
   request exceeds Qdrant's request limit: `QDRANT_CHUNK_SIZE` (per-request budget in MB)
   and `QDRANT_MAX_BATCH_CHUNKS` (hard cap on points per request).
-- **The invariant `Qdrant ⊆ Tiler`.** Every Qdrant point is backed by a tiler tile,
-  enforced by write order (the tiler inserts the doc's row before its first tile leaves,
-  *then* virag writes points; the tiles are served once the ingest commits) and by
-  reconcile. A query therefore never returns a hit whose tile the tiler can't
-  regenerate.
+- **`Qdrant ⊆ Tiler`.** Every Qdrant point is backed by a tiler tile, by write order
+  (the tiler inserts the doc's row before its first tile leaves, *then* virag writes
+  points; the tiles are served once the ingest commits) and by reconcile, which deletes
+  the points of what the tiler no longer serves. A hit whose tile the tiler refuses
+  all the same is skipped by the chat.
 - **One enroll of a document at a time.** At `begin` — the first moment the `doc_id` is
   known — the enroll takes the document: the key `enroll:<doc_id>` in Valkey, holding
   its process's token (`Coordinator.enrolling`, §10), released when the enroll ends. A
   second enroll of the same document answers `409 ENROLL_IN_PROGRESS` and touches
-  nothing; reconcile and a revision's sync leave a held document to its enroll. So the
+  nothing; a reconcile pass leaves a held document to its enroll. So the
   points of a document are written, and rolled back, by one request only.
-- **The pending marker.** Having taken the document, the enroll stamps the tiler's indexed
-  metadata with `virag_enrolled_at = 0` (pending) and drops the document's earlier
-  points; on success it sets `virag_enrolled_at` to the epoch. On any failure after the
-  pending mark the partial points are rolled back out of Qdrant; a doc the tiler held
-  before stays in place and pending — and, no enroll holding it any more, is enrolled
-  again by the next reconcile pass; a new one the tiler drops with its ingest. An enroll
-  that could not even mark the document pending leaves its points as they were; when the
-  mark finds no document — the tiler dropped it, its ingest having failed right after
-  `Begin` — the enroll answers with what the stream ended with, not with the mark. Before
-  the rollback delete the enroll checks the document is still its own (fencing): a
-  process that stalled past its lease may find another enroll writing it already.
+- **Nothing is noted about an enroll.** Having taken the document, the enroll patches the
+  tiler's metadata with what the upload came with (the name, mostly — the tiler keeps a
+  document's metadata for everyone, points carry none) and drops the document's earlier
+  points. On any failure after that the partial points are rolled back out of Qdrant,
+  and that is all: no mark is left in the tiler. A new document the tiler drops with
+  its ingest; one it holds is found unindexed by the next reconcile pass and indexed
+  from the stored tiles. When the patch finds no document — the tiler dropped it, its
+  ingest having failed right after `Begin` — the enroll answers with what the stream
+  ended with, not with the patch. Before the rollback delete the enroll checks the
+  document is still its own (fencing): a process that stalled past its lease may find
+  another enroll writing it already.
 - **One collection per write.** Taking the document also pins the enroll to the physical
   collection the alias resolves to then; every upsert and the rollback delete go there.
   A revision swapping the alias meanwhile never splits a document across two
-  collections: the document is in its journal, and the revision syncs it into the new
-  collection once the enroll is done. With Valkey unreachable the document cannot be
-  taken, and the enroll answers `503 NOT_READY` before touching anything.
+  collections: the pass that follows the swap finds the document missing from the new
+  one and indexes it there. With Valkey unreachable the document cannot be taken, and
+  the enroll answers `503 NOT_READY` before touching anything.
 
 ## 9. Reconcile, the collection scheme & revision
 
@@ -317,83 +309,92 @@ configured `QDRANT_COLLECTION_NAME`. The alias points to a versioned physical co
 collection already sitting under `QDRANT_COLLECTION_NAME` (the pre-alias layout) is
 refused at startup — the alias cannot take a name a collection holds.
 
-**Reconcile** (`Reconciler`, `reconcile.py`) runs once at startup and then on
-`VIRAG_RECONCILE_INTERVAL_SEC` (0 disables the loop; the startup pass still runs), in
-the one process leading it (§10). Two passes:
+**Reconcile** (`Reconciler`, `reconcile.py`) makes a collection hold exactly what the
+tiler holds. The tiler is the corpus — a document exists once the tiler has taken it —
+and a collection is an index over it. A pass reads both — the collection first (a scroll
+of every point's `doc_id` and mark), then the tiler's listing (`POST /docs/search`) — and
+closes the difference in both directions:
 
-1. *Enforce `Qdrant ⊆ Tiler`.* List every tiler `doc_id` (`POST /docs/search`) and every
-   Qdrant `doc_id` (scroll), and delete from Qdrant any `doc_id` the tiler no longer has.
-   This is also how a document deleted from the tiler gets its stale points removed
-   (delete-propagation) — on the next reconcile pass. Points of a doc the tiler
-   quarantined go too: its tiles answer `410`, so they would only crowd live hits out
-   of `top_k`; a re-enroll brings the points back. A doc being enrolled anywhere in the
-   cluster is left to its enroll: the keys are read last, right before the delete.
-2. *Finish abandoned enrolls.* A doc that is pending (`virag_enrolled_at == 0`) while
-   nobody is enrolling it (no `enroll:<doc_id>` of a live process) was left by an
-   enroll that failed or died — no age to wait out. If `VIRAG_SELF_HEAL` is on and the
-   tiler doc is complete and not quarantined, it is **enrolled again** from the tiler's
-   stored tiles: the same `Enroller`, fed the tiler's `GET /doc/{id}/tiles` stream
-   instead of an ingest (`enroll_stored`). Otherwise its partial points are dropped
-   (`Enroller.drop`) and it is left for a re-enroll. Docs are taken one at a time, each
-   under its key; one that fails stays pending for the next pass.
+- *What the tiler no longer serves goes.* The points of a `doc_id` the tiler does not
+  list, or lists quarantined (its tiles answer `410`: they would only crowd live hits
+  out of `top_k`), are deleted. This is how a document deleted in the tiler leaves the
+  search.
+- *What the collection does not hold whole is indexed from scratch.* A document the
+  tiler serves is whole when the number of its points marked `completed` equals its
+  tile count. One that is not — no points, some points, points nobody marked — has
+  what is left of it dropped and all of it written again from the tiler's stored tiles,
+  in bulk, and marked at the end. Nothing is continued from where it stopped.
 
-   The pass works from a listing, and a listing ages: an enroll may take a document and
-   finish it between the listing and the pass coming to it. So `Enroller.drop` asks the
-   tiler for the document's mark again, with the document's key held, and leaves the
-   points of an enrolled document alone — the same for a revision's sync, which drops
-   through it too.
+Nothing but the two stores says what there is to do: no mark in the tiler, no journal,
+no record of an enroll that failed. Whatever left a document half-indexed — an enroll
+cut short by the death of its process, a document put into the tiler past virag, a lost
+Qdrant volume — the pass finds by looking, and the same pass serves every case:
 
-**One writer.** A document's points in the serving collection are written and dropped
-only through the `Enroller`, under the document's key: by `/enroll`, by reconcile's
-second pass, and by a revision's sync after its swap. The exceptions hold no key and
-only look at the keys: reconcile's first pass, which deletes points of documents the
-tiler no longer serves, and a revision's build, which writes a collection nobody reads
-yet.
+| Where | When |
+|---|---|
+| the serving collection | at startup and every `VIRAG_RECONCILE_INTERVAL_SEC` (an hour; `0` = at startup only), in the one process leading it (§10) |
+| a revision's build | twice: the empty collection is filled, then looked at again |
+| the collection an alias was just moved to | after a revision's swap or a rollback's repoint |
 
-**The flat re-embed** (`Enroller.reembed`) is how a revision builds its
-collection: every `(doc_id, tile_num)` of the docs is cut into batches of
+**Before it touches anything** a pass asks whether the collection is still what it was
+built from (`Binding.check`): the tiler's volume, its `render_version`, the retriever's
+signature — taken again each time, which is also where a retriever changed under a
+running process is found. On a mismatch the pass touches nothing: on another volume
+every point would look orphaned, and another retriever's vectors may not be added.
+
+**On the serving collection a pass holds what it touches.** It takes the documents it
+is about to write or delete as an enroll takes one (`Coordinator.holding`, §10), a
+batch of `Reconciler.BATCH` (256) at a time, and looks at them again once they are held
+— the tiler's listing for the ones to delete, the collection for the ones to index: a
+listing ages, and an enroll may have finished a document between the pass's look and
+its hold. Such a document is left alone; one a live process is enrolling is not taken at
+all and is that enroll's to finish. A build nobody else reads or writes needs neither.
+
+**The bulk writer** (`Enroller.reembed`) is what a pass indexes with: every
+`(doc_id, tile_num)` of a batch of documents is cut into batches of
 `VIRAG_ENROLL_BATCH_SIZE` *across document boundaries*, each batch fetches its tiles
 concurrently (bulk, capped by `TILER_MAX_CONCURRENCY`), embeds them in one bulk retriever
 call and upserts once; a window of batches derived from the tiler cap stays in flight. A
 failed batch fails the docs it touched; they are retried once in per-document batches.
-The docs a pass wrote whole are marked `completed` at its end.
+The docs written whole are marked `completed` at the end; a doc that still failed stays
+unmarked — unseen by a search — and is the next pass's to try again.
 
-**Revision** (`virag/revision.py`, `POST /revision`) is a background full re-embed with a
-blue-green swap: take the job (`revision:on`, one across the cluster, §10); refuse while
-the tiler is not serving, and note its `render_version`; resolve the serving collection;
-drop any leftover `__vN+1` and create it; start the journal; re-embed every
-complete, non-quarantined tiler doc into it; abort without a swap (dropping the build)
-if docs still fail; enforce `Qdrant ⊆ Tiler` on it; abort likewise if the tiler's
-`render_version` changed meanwhile, else stamp it on the build; check the job is still
-this process's (fencing: a process whose lease expired may have been replaced); swap the
-alias, keeping the replaced collection (stamped `retired_at`) as the rollback target;
-read the journal; wait up to `VIRAG_REVISION_DRAIN_TIMEOUT_SEC` for the enrolls in
-flight at that moment (one of them may still be writing into the old collection); sync
-the journaled docs into the new collection — each through the `Enroller`: enrolled
-again from its stored tiles if the tiler holds it complete and enrolled, its points
-dropped otherwise; a doc being enrolled is left to its enroll, which writes it there
-whole; enforce the invariant again. New writes are never mirrored into the build — the journal
-of documents enrolled meanwhile (by `/enroll` or self-heal, in any process; including
-those already in flight at the start) plus the post-swap sync closes the gap. Use it after a retriever-model change and after a tiler render change. The
-request may land on any process: that process runs the job, and every process answers
-`GET /revision`.
+**Revision** (`virag/revision.py`, `POST /revision`) indexes the whole corpus into a
+fresh collection and swaps it in — reconcile given another collection: take the job
+(`revision:on`, one across the cluster, §10); refuse while the tiler is not serving, and
+note its `render_version`; resolve the serving collection; drop any leftover `__vN+1`,
+create it and stamp it with what it is built from — that `render_version` and this
+process's retriever signature; run a reconcile pass over it (it is empty, so every
+document the tiler can serve is indexed), then another, for what the tiler took while
+the first one ran; abort without a swap (dropping the build) if docs still fail, or if a
+pass refused the build — the tiler's render or the retriever changed under it; abort
+likewise if the tiler's `render_version` changed since; check the job is still this
+process's (fencing: a process whose lease expired may have been replaced); swap the
+alias, keeping the replaced collection as the rollback target; wait up to
+`VIRAG_REVISION_DRAIN_TIMEOUT_SEC` for the enrolls in flight at that moment (one of them
+may still be writing into the old collection); run a reconcile pass over the collection
+now serving — whatever was enrolled into the old one since the build's last pass is in
+the tiler and not here, and is indexed. New writes are never mirrored into the build,
+and nothing records them: they are found by comparing with the tiler. Use it after a
+retriever-model change and after a tiler render change. The request may land on any
+process: that process runs the job, and every process answers `GET /revision`.
 
 **Rollback** (`POST /revision/rollback`) repoints the alias to the retained collection,
 waits for the enrolls in flight (they may be writing into the abandoned one), drops it
-and syncs the docs enrolled since `retired_at`, under the same job lock and journal. It is refused when
-the retained collection was embedded from another `render_version` than the tiler's.
+and runs a reconcile pass over the restored one — what was enrolled, or deleted, since
+it stopped serving — under the same job lock. It is refused when the retained collection
+was embedded from another `render_version` than the tiler's, or by another retriever.
 
 **A job past its alias move is always finished.** Before the swap a job that stops is
 failed and costs nothing: the old collection keeps serving, the next request rebuilds.
-After it the alias points at a collection that lacks the journaled docs, though the
-tiler has them enrolled — invisible to reconcile. So from the alias move on a job that
-stops (its process died or was shut down, a backend failed it) keeps the status
-`running` and lets go of `revision:on`; `resume_orphaned` — every process, at startup
-and on the reconcile interval — finds a `running` job nobody holds whose `collection`
-is the serving one, takes it over and runs only its tail: the wait for the enrolls in
-flight, the sync, the invariant. Everything the tail needs outlives the process: the
-journal in Valkey, and in the status the collections' names and — published before a
-rollback's repoint — its `retired_at`.
+After it the alias points at a collection that may lack a few documents. So from the
+alias move on a job that stops (its process died or was shut down, a backend failed it)
+keeps the status `running` and lets go of `revision:on`; `resume_orphaned` — every
+process, at startup and on the reconcile interval — finds a `running` job nobody holds
+whose `collection` is the serving one, takes it over and runs only its tail: the wait
+for the enrolls in flight and the reconcile pass. The tail needs nothing of the process
+that died but the collections' names in the status: what is missing is found by
+looking — and the periodic pass would find it too, an interval later.
 
 **render_version.** The tiler binds `render_version` to its volume like geometry and
 never serves a doc rendered by another one; every tile it returns names its
@@ -408,17 +409,16 @@ swap) → both serve.
 
 ## 10. Coordination of virag processes
 
-Chat needs nothing shared: it reads through the Qdrant alias and the tiler. Four things
+Chat needs nothing shared: it reads through the Qdrant alias and the tiler. Three things
 do, and they live in Valkey, behind the **`Coordinator`** (`coordination.py`); Qdrant
 stays the source of truth for the collections — the alias is the one atomic pointer to
-the serving collection, resolved afresh wherever it matters:
+the serving collection, resolved afresh wherever it matters — and the tiler for the
+corpus. Valkey holds only who is alive and who holds what, never what was done:
 
 1. the revision / rollback job — one at a time, its status readable from any process;
-2. the journal of documents enrolled while the job runs;
-3. the documents being enrolled — one enroll of a document at a time; they also seed
-   the journal, are what the job waits for after a swap, and are left alone by
-   reconcile and the sync;
-4. the reconcile pass — one per interval across the cluster.
+2. the documents being enrolled, or held by a reconcile pass — one writer of a
+   document's points at a time; they are also what the job waits for after a swap;
+3. the reconcile pass over the serving collection — one per interval across the cluster.
 
 **Leases.** Every process holds one key with a TTL, `procs:<token>`
 (`VIRAG_PROCESS_TTL_SEC`, 30 s), renewed every ttl/3 with `SET XX` — only while it still
@@ -439,10 +439,9 @@ nobody waits out the TTL.
 |---|---|
 | `procs:<token>` | the lease: `{host, pid, started_at}`, with the TTL |
 | `enroll:<doc_id>` | the token of the process enrolling this document |
-| `revision:on` | the token of the process running the revision / rollback; while it exists, enrolls journal their documents |
+| `revision:on` | the token of the process running the revision / rollback |
 | `reconcile:on` | the token of the reconcile leader |
 | `revision:status` | the job status, with its `owner` |
-| `revision:journal` | the doc_ids enrolled while the job ran |
 
 **Rules.**
 
@@ -455,33 +454,35 @@ nobody waits out the TTL.
   alias (§9), left for the next request otherwise. Before the swap (or the rollback's repoint) the job checks it
   still holds `revision:on` and its lease — the fencing that keeps a replaced process
   from swapping. On the way out it publishes the outcome and `DELIFEQ`s the lock.
-- *Enrolls and journal.* An enroll takes its document (`enroll:<doc_id>`; held by a
-  live process → `409 ENROLL_IN_PROGRESS`), then journals it if `revision:on` exists,
-  then resolves the alias. The job sets `revision:on` first, then snapshots the
-  documents being enrolled into the journal. Each enroll is therefore in the snapshot or
-  sees the flag — no transaction needed; one that finished before the snapshot finished
-  before the job read the tiler. The journal is read right after the swap: an enroll
-  that resolved the old collection journaled its document before it resolved.
+- *Enrolls.* An enroll takes its document (`enroll:<doc_id>`; held by a live process →
+  `409 ENROLL_IN_PROGRESS`), then resolves the alias, and writes that collection to the
+  end.
+- *A reconcile pass* over the serving collection takes the documents it is about to
+  write or delete the same way, a batch at a time (`Coordinator.holding`), and looks at
+  them again once they are held: one a live process holds is left to that enroll, and an
+  enroll that arrives meanwhile is refused until the batch is done. A pass over a build
+  takes nothing — nobody else reads or writes it.
 - *Drain.* Right after the swap the job notes the documents being enrolled and polls
   until those enrolls are over: any of them may have resolved the old collection, while
   whoever takes a document later resolves the new one. Which collection an enroll
   writes is therefore not kept in Valkey. Documents held by dead processes are ignored
-  and their keys dropped; they stay pending in the tiler for reconcile.
-- *Who only looks.* Reconcile's cleanup and the sync after a swap never take a
-  document: they list the documents being enrolled (a scan of `enroll:*`) and skip
-  them.
+  and their keys dropped. The pass that follows indexes into the new collection whatever
+  those enrolls wrote into the old one.
 - *Reconcile lead.* Each tick, every process: lead already → run; `reconcile:on` free →
   `SET NX`; leader dead → `SET IFEQ`; else skip. The lead stays while the leader lives
   and moves within one TTL plus one interval after it dies.
 
 **Failure modes.** A process killed outright loses its in-flight requests (the client
 retries, on another process); `restart` brings it back under a new token. The documents it was
-enrolling are free once its lease is gone; a job it ran reads as `owner lost`: with the
+enrolling are free once its lease is gone, and what it left of them — points nobody
+marked — is the next reconcile pass's to redo; a job it ran reads as `owner lost`: with the
 alias untouched the next `POST /revision` takes over, and with the alias moved a live
 process finishes it at its next upkeep (§9). Valkey unreachable: chat keeps serving, enroll answers `503 NOT_READY`, a job
 fails at its next step without swapping, reconcile skips its pass; past the TTL the
-processes restart on their expired leases. Valkey runs with AOF, so a short restart
-keeps the leases and the journal.
+processes restart on their expired leases. Nothing in Valkey is the record of any work:
+what is indexed is read from Qdrant and what there is to index from the tiler, so a
+Valkey that comes back empty costs only the locks — whoever held one finds its lease
+gone and restarts.
 
 An upstream that vanishes without closing its connections (its host or the network went
 down) is noticed in about 25 s (TCP keepalive, §6): the enroll reading its stream fails,
@@ -498,10 +499,10 @@ virag/
   main.py            # app, lifespan (clients, dependency checks, binding, lease, reconcile, render_version check), router order
   settings.py        # pydantic-settings sections: every env var, its default and bounds
   binding.py         # Binding: the collection ↔ the tiler's volume, its render_version, the retriever's signature
-  coordination.py    # Coordinator: leases, documents being enrolled + journal, drain, the revision job, the reconcile lead
-  enroll.py          # Enroller: the one writer of points — a tile stream of the tiler (an ingest, or a stored doc) → a document's points; the flat re-embed of a revision's build
-  reconcile.py       # Reconciler: Qdrant ⊆ Tiler self-repair (startup + periodic) — the invariant, abandoned enrolls
-  revision.py        # RevisionManager: background revision / rollback job — the build, the alias move, journal sync
+  coordination.py    # Coordinator: leases, documents being enrolled or held by a reconcile pass, drain, the revision job, the reconcile lead
+  enroll.py          # Enroller: the writer of points — the tile stream of an ingest → a document's points; the bulk writer of a reconcile pass
+  reconcile.py       # Reconciler: one pass makes a collection hold exactly what the tiler holds — the periodic pass, a revision's build, the pass after an alias move
+  revision.py        # RevisionManager: background revision / rollback job — a build filled by reconcile passes, the alias move, the pass after it
   rag.py             # Rag: the tiles a question is answered from — RagConfig (the `rag` field), retrieval, integrity check, rerank, injection, sources
   errors.py          # ApiError, its factories by status (conflict, unprocessable, not_ready, …) + the uniform {"error": {...}} envelope
   metrics.py         # the Prometheus metrics virag exposes at /metrics

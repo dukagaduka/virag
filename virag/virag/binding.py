@@ -18,7 +18,9 @@ A collection carries in its metadata what its vectors came from:
                        embedded into it and nothing is searched in it: /enroll and a chat
                        with RAG answer 409 RETRIEVER_MISMATCH.
 
-A collection that carries none of it yet is bound on the first start.
+A collection that carries none of it yet is bound on the first start. A reconcile pass
+asks again before it touches a collection (`check`): on another volume, another render
+or another retriever it touches nothing.
 """
 
 from __future__ import annotations
@@ -141,6 +143,38 @@ class Binding:
             return
 
         raise conflict(self._mismatch(meta), code=self.RETRIEVER_MISMATCH, **self._distances(meta))
+
+
+    async def check(self, *, collection: str | None = None) -> str | None:
+        """Why nothing may be written into the serving collection — or into `collection`
+        — nor deleted from it right now: what it was built from is not what the tiler
+        and the retriever are now. None when the binding holds. Asked before every
+        reconcile pass, of the tiler and the retriever as they answer at that moment; it
+        is also where a retriever changed under a running process is found."""
+        info = await self.tiler.get_info()
+        meta = await self.store.get_collection_metadata(collection=collection)
+
+        if meta.get("tiler_volume_id") != info.get("volume_id"):
+            return (
+                f"the collection was embedded from tiler volume {meta.get('tiler_volume_id')}, "
+                f"the tiler serves volume {info.get('volume_id')} now"
+            )
+
+        if meta.get("render_version") != info.get("render_version"):
+            return (
+                f"the collection was embedded from render_version {meta.get('render_version')}, "
+                f"the tiler renders {info.get('render_version')} now (POST /revision)"
+            )
+
+        self.signature = await self.retriever.signature()
+
+        if not self.fits(meta):
+            if collection is None:
+                self.retriever_fits = False
+
+            return self._mismatch(meta)
+
+        return None
 
 
     def stamp(self) -> dict:

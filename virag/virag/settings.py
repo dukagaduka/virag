@@ -192,10 +192,13 @@ class EnrollSettings(_Section):
 
 
 class ReconcileSettings(_Section):
+    """How often the serving collection is compared with the tiler. The pass only has
+    something to do after a document was deleted in the tiler or an enroll was cut short
+    by its process's death; it also runs at every start."""
+
     model_config = SettingsConfigDict(env_prefix="VIRAG_")
 
-    self_heal: bool = True
-    interval_sec: int = Field(300, ge=0, validation_alias="VIRAG_RECONCILE_INTERVAL_SEC")  # 0 = startup only
+    interval_sec: int = Field(3600, ge=0, validation_alias="VIRAG_RECONCILE_INTERVAL_SEC")  # 0 = startup only
 
 
 class RevisionSettings(_Section):

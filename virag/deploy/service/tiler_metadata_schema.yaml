@@ -6,8 +6,3 @@ fields:
   - key: name
     type: text
 
-  # virag's enroll marker (virag semantics; the tiler only indexes it): 0 while an
-  # enroll is pending, epoch seconds once Qdrant is confirmed.
-  - key: virag_enrolled_at
-    type: number
-

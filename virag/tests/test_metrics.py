@@ -19,7 +19,7 @@ from virag.enroll import Enroller
 from virag.errors import ApiError
 from virag.reconcile import Reconciler
 from virag.revision import RevisionManager
-from virag.settings import EnrollSettings, ReconcileSettings, RerankerSettings, RevisionSettings
+from virag.settings import EnrollSettings, RerankerSettings, RevisionSettings
 
 from conftest import (
     FakeBinding,
@@ -392,22 +392,24 @@ def test_a_document_held_by_another_enroll_is_counted_apart(make_client):
 def _parts(store, tiler, coordinator=None):
     coordinator = coordinator if coordinator is not None else make_coordinator(store)
     enroller = Enroller(store, coordinator, tiler, FakeRetriever(), EnrollSettings(batch_size=4))
-    reconciler = Reconciler(store, coordinator, tiler, enroller, FakeBinding(), ReconcileSettings(self_heal=True, interval_sec=0))
+    reconciler = Reconciler(store, coordinator, tiler, enroller, FakeBinding())
 
     return coordinator, enroller, reconciler
 
 
 def test_a_reconcile_pass_is_timed_and_counts_what_it_did():
     store, tiler = FakeStore(), FakeTiler()
-    store._doc_ids = {"kept", "dangling"}
-    tiler.stored = [tiler_doc("kept")]
-    tiler.pending = [tiler_doc("abandoned", 1, enrolled_at=0), tiler_doc("incomplete", 0, complete=False, enrolled_at=0)]
+    store.hold("kept", 1)
+    store.hold("gone", 1)
+    tiler.stored = [tiler_doc("kept"), tiler_doc("missing", 2), tiler_doc("broken", 1)]
+    tiler.fail_tiles = {("broken", 0)}
     _, _, reconciler = _parts(store, tiler)
 
     with grown("virag_reconcile_seconds_count"), \
-            grown("virag_reconcile_docs_total", action="dangling"), \
-            grown("virag_reconcile_docs_total", action="healed"), \
-            grown("virag_reconcile_docs_total", action="dropped"):
+            grown("virag_reconcile_docs_total", action="deleted"), \
+            grown("virag_reconcile_docs_total", action="indexed"), \
+            grown("virag_reconcile_docs_total", action="failed"), \
+            grown("virag_reconcile_docs_total", 0, action="busy"):
         asyncio.run(reconciler.run())
 
     assert value("virag_reconcile_leader") == 1
@@ -434,7 +436,7 @@ def test_a_revision_job_is_counted_by_its_outcome():
     store.metadata = {"tiler_volume_id": "vol-test", "render_version": "rv-old"}
     tiler.stored = [tiler_doc("a", 2), tiler_doc("b", 1, complete=False)]
     coordinator, enroller, reconciler = _parts(store, tiler)
-    manager = RevisionManager(store, coordinator, tiler, enroller, reconciler, FakeBinding(), RevisionSettings(revision_drain_timeout_sec=5))
+    manager = RevisionManager(store, coordinator, tiler, reconciler, FakeBinding(), RevisionSettings(revision_drain_timeout_sec=5))
 
     running = []
 

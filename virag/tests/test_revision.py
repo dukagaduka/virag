@@ -1,4 +1,4 @@
-"""Revision job: background build, journal sync after the swap, abort
+"""Revision job: a build filled by reconcile passes, the pass after the swap, abort
 without swap, rollback, and the job's lock and status shared across processes."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from virag.enroll import Enroller
 from virag.errors import ApiError
 from virag.reconcile import Reconciler
 from virag.revision import RevisionManager
-from virag.settings import EnrollSettings, ReconcileSettings, RevisionSettings
+from virag.settings import EnrollSettings, RevisionSettings
 
 from fastapi.testclient import TestClient
 
@@ -24,9 +24,9 @@ def _manager(store, tiler, coordinator=None, binding=None):
     coordinator = coordinator if coordinator is not None else make_coordinator(store)
     binding = binding if binding is not None else FakeBinding()
     enroller = Enroller(store, coordinator, tiler, FakeRetriever(), EnrollSettings(batch_size=4))
-    reconciler = Reconciler(store, coordinator, tiler, enroller, binding, ReconcileSettings(self_heal=True, interval_sec=0))
+    reconciler = Reconciler(store, coordinator, tiler, enroller, binding)
 
-    return RevisionManager(store, coordinator, tiler, enroller, reconciler, binding, RevisionSettings(revision_drain_timeout_sec=5))
+    return RevisionManager(store, coordinator, tiler, reconciler, binding, RevisionSettings(revision_drain_timeout_sec=5))
 
 
 def _run_job(manager, start) -> dict:
@@ -39,27 +39,27 @@ def _run_job(manager, start) -> dict:
     return asyncio.run(go())
 
 
-def test_revision_builds_swaps_and_syncs_journal():
+def test_revision_builds_swaps_and_indexes_what_was_enrolled_into_the_old_collection():
     store, tiler = FakeStore(), FakeTiler()
     store.metadata = {"tiler_volume_id": "vol-test", "render_version": "rv-old"}
-    tiler.stored = [_doc("a", 2), _doc("b", 1, complete=False), _doc("q", 1, quarantined=True), _doc("fresh", 1)]
+    store.hold("a", 2)                                                  # the serving collection, c__v1
+    tiler.stored = [_doc("a", 2), _doc("b", 1, complete=False), _doc("q", 1, quarantined=True)]
     manager = _manager(store, tiler)
+    swap = store.swap_alias
 
-    listing = tiler.docs
+    async def swapping(new_physical, old_physical, stale_previous):
+        # An enroll finishes into the collection being replaced, after the build's last look.
+        tiler.stored.append(_doc("fresh", 1))
+        store.hold("fresh", 1, collection=old_physical)
 
-    async def docs(*, filters=None):
-        if not getattr(tiler, "enrolled_fresh", False):
-            tiler.enrolled_fresh = True
-            async with manager.coordinator.enrolling("fresh"):        # enrolled while building
-                pass
-        return await listing(filters=filters)
+        await swap(new_physical, old_physical, stale_previous)
 
-    tiler.docs = docs
+    store.swap_alias = swapping
 
     status = _run_job(manager, manager.start)
 
     assert status["state"] == "succeeded"
-    assert status["total"] == 4 and status["skipped"] == 2 and status["reembedded"] == 2
+    assert status["total"] == 3 and status["skipped"] == 2 and status["reembedded"] == 1
     assert status["synced"] == 1
     assert store.swapped_to == "c__v2"
     assert store.previous_name == "c__v1"                               # retained for rollback
@@ -67,10 +67,35 @@ def test_revision_builds_swaps_and_syncs_journal():
         "tiler_volume_id": "vol-test", "render_version": "rv-test",
         "retriever_signature": "sig-1", "retriever_model": "retriever-model",
     }
+    assert store.indexed() == {"a": 2, "fresh": 1}                      # the collection now serving holds both
     assert all(u["collection"] == "c__v2" for u in store.upserts)
-    assert ("fresh", "c__v2") in zip(store.deletes, store.delete_collections)   # re-synced after swap
-    assert {doc_id for doc_id, _ in tiler.metadata_patches} == {"fresh"}   # enrolled again, by the Enroller
-    assert tiler.doc_stream_calls == ["fresh"]                          # from its stored tiles
+    assert tiler.metadata_patches == []                                 # nothing is noted in the tiler
+
+
+def test_what_is_enrolled_while_the_build_is_filled_is_found_by_its_second_pass():
+    store, tiler = FakeStore(), FakeTiler()
+    store.metadata = {"tiler_volume_id": "vol-test", "render_version": "rv-test"}
+    tiler.stored = [_doc("a", 1)]
+    manager = _manager(store, tiler)
+    listing = tiler.docs
+    looks = []
+
+    async def docs():
+        seen = await listing()
+        looks.append(len(seen))
+
+        if len(looks) == 1:
+            tiler.stored.append(_doc("during", 2))                      # taken by the tiler while the first pass runs
+
+        return seen
+
+    tiler.docs = docs
+
+    status = _run_job(manager, manager.start)
+
+    assert status["state"] == "succeeded"
+    assert status["reembedded"] == 2 and status["synced"] == 0          # both in before the swap
+    assert store.indexed() == {"a": 1, "during": 2}
 
 
 def test_revision_releases_the_job_and_publishes_its_outcome():
@@ -315,18 +340,21 @@ def test_a_revision_replaces_a_collection_another_retriever_built():
     assert binding.fits(store.metadata)
 
 
-def test_rollback_resyncs_docs_enrolled_since_retirement():
+def test_rollback_brings_the_restored_collection_to_what_the_tiler_holds_now():
     store, tiler = FakeStore(), FakeTiler()
     store.physical_name, store.previous_name = "c__v2", "c__v1"
-    store.collection_metadata = {"c__v1": {"render_version": "rv-test", "retired_at": 100}}
-    tiler.stored = [_doc("old", 1, enrolled_at=50), _doc("new", 1, enrolled_at=150)]
+    store.collection_metadata = {"c__v1": {"render_version": "rv-test"}}
+    store.hold("old", 1, collection="c__v1")
+    store.hold("deleted-since", 1, collection="c__v1")                  # gone from the tiler after c__v1 stopped serving
+    tiler.stored = [_doc("old", 1), _doc("new", 1)]                     # "new" was enrolled into c__v2 only
     manager = _manager(store, tiler)
 
     status = _run_job(manager, manager.start_rollback)
 
-    assert status["state"] == "succeeded"
+    assert status["state"] == "succeeded" and status["synced"] == 1
     assert status["collection"] == "c__v1" and status["abandoned"] == "c__v2"
     assert store.dropped == ["c__v2"]                                   # once the enrolls in flight ended
+    assert store.indexed() == {"old": 1, "new": 1}
     assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["new"]
     assert {u["collection"] for u in store.upserts} == {"c__v1"}
 
@@ -352,25 +380,25 @@ def test_revision_api_starts_in_background_and_reports_status():
 # a job that stopped after moving the alias
 # ---------------------------------------------------------------------------
 
-def _left_running(store, tiler, *, journal=(), **status):
+def _left_running(store, tiler, **status):
     """A job its process left `running` and died; returns the manager of another, live process."""
     dead = make_coordinator(store)
     valkey = dead.valkey
     valkey.values[REVISION_ON] = (dead.token, None)
     valkey.values[REVISION_STATUS] = ({"state": "running", "owner": dead.identity, **status}, None)
-    valkey.sets["revision:journal"] = set(journal)
     valkey.expire(lease_key(dead))
 
     return _manager(store, tiler, make_coordinator(store, valkey=valkey))
 
 
 def test_a_revision_left_after_its_swap_is_finished_by_another_process():
+    """Nothing of the dead process is needed but the name of the collection now serving:
+    what it lacks is found by looking."""
     store, tiler = FakeStore(), FakeTiler()
     store.physical_name, store.previous_name = "c__v2", "c__v1"        # the swap happened
-    tiler.stored = [_doc("built", 1), _doc("fresh", 1)]                   # fresh: enrolled during the build
-    manager = _left_running(
-        store, tiler, journal={"fresh"}, kind="revision", collection="c__v2", phase="building", reembedded=1,
-    )
+    store.hold("built", 1)
+    tiler.stored = [_doc("built", 1), _doc("fresh", 1)]                 # fresh: enrolled into c__v1 at the swap
+    manager = _left_running(store, tiler, kind="revision", collection="c__v2", phase="building", reembedded=1)
 
     status = _run_job(manager, manager.resume_orphaned)
 
@@ -384,7 +412,7 @@ def test_a_revision_left_after_its_swap_is_finished_by_another_process():
 
 def test_a_revision_left_before_its_swap_is_not_resumed():
     store, tiler = FakeStore(), FakeTiler()                             # still serving c__v1
-    manager = _left_running(store, tiler, journal={"fresh"}, kind="revision", collection="c__v2", phase="building")
+    manager = _left_running(store, tiler, kind="revision", collection="c__v2", phase="building")
 
     async def go():
         await manager.resume_orphaned()
@@ -400,10 +428,9 @@ def test_a_revision_left_before_its_swap_is_not_resumed():
 def test_a_rollback_left_after_its_repoint_is_finished_by_another_process():
     store, tiler = FakeStore(), FakeTiler()
     store.physical_name = "c__v1"                                       # repointed back already
-    tiler.stored = [_doc("old", 1, enrolled_at=50), _doc("new", 1, enrolled_at=150)]
-    manager = _left_running(
-        store, tiler, kind="rollback", collection="c__v1", abandoned="c__v2", retired_at=100, phase="repointing",
-    )
+    store.hold("old", 1)
+    tiler.stored = [_doc("old", 1), _doc("new", 1)]
+    manager = _left_running(store, tiler, kind="rollback", collection="c__v1", abandoned="c__v2", phase="repointing")
 
     status = _run_job(manager, manager.resume_orphaned)
 
@@ -436,7 +463,7 @@ def test_of_two_processes_one_finishes_the_job():
     store, tiler = FakeStore(), FakeTiler()
     store.physical_name = "c__v2"
     tiler.stored = [_doc("fresh", 1)]
-    first = _left_running(store, tiler, journal={"fresh"}, kind="revision", collection="c__v2", phase="syncing")
+    first = _left_running(store, tiler, kind="revision", collection="c__v2", phase="syncing")
     second = _manager(store, tiler, make_coordinator(store, valkey=first.coordinator.valkey))
 
     async def go():
@@ -451,7 +478,7 @@ def test_of_two_processes_one_finishes_the_job():
 
     assert status["state"] == "succeeded"
     assert second._task is None
-    assert tiler.doc_stream_calls == ["fresh"]                          # synced once
+    assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["fresh"]   # indexed once
 
 
 def test_a_job_failed_by_a_backend_after_its_swap_stays_running_and_is_finished_later():
@@ -538,98 +565,3 @@ def test_a_job_shut_down_while_building_is_failed():
 
     assert status["state"] == "failed" and "cancelled" in status["error"]
     assert not hasattr(store, "swapped_to")
-
-
-# ---------------------------------------------------------------------------
-# the sync after a swap
-# ---------------------------------------------------------------------------
-
-def _sync(manager, doc_ids):
-    manager.status = {"kind": "revision"}
-
-    return manager._sync(set(doc_ids))
-
-
-def test_sync_mirrors_the_tiler_for_the_given_docs():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [
-        _doc("live", 1),
-        _doc("pending", 1, enrolled_at=0),                              # rolled-back enroll
-        _doc("partial", 1, complete=False, enrolled_at=0),              # its ingest never committed
-        _doc("quarantined", 1, quarantined=True),                       # the invariant pass's to delete
-        _doc("untouched", 1),
-    ]
-    manager = _manager(store, tiler)
-
-    failed = asyncio.run(_sync(manager, {"live", "pending", "partial", "quarantined", "gone"}))
-
-    assert failed == set()
-    assert sorted(store.deletes) == ["gone", "live", "partial", "pending"]  # all dropped first
-    assert set(store.delete_collections) == {"c__v1"}                   # the serving collection
-    assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["live"]
-    assert tiler.doc_stream_calls == ["live"]
-
-
-def test_sync_leaves_a_document_being_enrolled_to_its_enroll():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [_doc("live", 1), _doc("enrolling", 1)]
-    manager = _manager(store, tiler)
-
-    async def go():
-        async with manager.coordinator.enrolling("enrolling"):
-            return await _sync(manager, {"live", "enrolling"})
-
-    assert asyncio.run(go()) == set()                                   # busy is not failed
-    assert store.deletes == ["live"]
-    assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["live"]
-
-
-def test_sync_keeps_the_points_of_a_doc_enrolled_after_it_read_the_tiler():
-    """A journaled doc whose enroll was running when sync read the tiler and was over
-    when sync came to it: the points are that enroll's, whole, in the serving collection."""
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [_doc("live", 1), _doc("raced", 3, enrolled_at=0)]
-    manager = _manager(store, tiler)
-    listing = tiler.docs
-
-    async def docs(*, filters=None):
-        seen = await listing(filters=filters)
-        tiler.stored = [_doc("live", 1), _doc("raced", 3)]              # its enroll ends right after the listing
-
-        return seen
-
-    tiler.docs = docs
-
-    failed = asyncio.run(_sync(manager, {"live", "raced"}))
-
-    assert failed == set()
-    assert store.deletes == ["live"]                                    # dropped to be written again; "raced" untouched
-    assert tiler.enrolled_calls == ["raced"]
-
-
-def test_a_doc_whose_state_cannot_be_read_fails_to_sync_and_keeps_its_points():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [_doc("pending", 1, enrolled_at=0)]
-    manager = _manager(store, tiler)
-
-    async def enrolled(doc_id):
-        raise ApiError(status_code=503, message="Cannot reach the tiler")
-
-    tiler.enrolled = enrolled
-
-    assert asyncio.run(_sync(manager, {"pending"})) == {"pending"}
-    assert store.deletes == []
-
-
-def test_a_doc_that_fails_to_sync_is_reported_and_the_rest_go_on():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [_doc("bad", 2), _doc("good", 1)]
-    tiler.fail_tiles = {("bad", 1)}
-    manager = _manager(store, tiler)
-
-    failed = asyncio.run(_sync(manager, {"bad", "good"}))
-
-    assert failed == {"bad"}
-    assert {p["doc_id"] for u in store.upserts for p in u["payloads"]} >= {"good"}
-    assert tiler.metadata_patches[-1] == ("good", tiler.metadata_patches[-1][1])
-    assert all(patch["virag_enrolled_at"] == 0 for doc_id, patch in tiler.metadata_patches if doc_id == "bad")

@@ -1,275 +1,291 @@
-"""reconcile: Qdrant ⊆ Tiler enforcement, and abandoned enrolls finished through the Enroller."""
+"""reconcile: one pass makes a collection hold exactly what the tiler holds — whatever
+left the difference."""
 
 from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from virag.enroll import Enroller
 from virag.errors import ApiError
 from virag.reconcile import Reconciler
-from virag.settings import EnrollSettings, ReconcileSettings
+from virag.settings import EnrollSettings
 
-from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, point_id, tiler_doc as _doc, lease_key, make_coordinator
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, lease_key, make_coordinator
 
 
-def _reconcile(store, tiler, coordinator=None, *, self_heal=True, retriever=None, binding=None):
-    """One reconcile pass, as the coroutine to run."""
+def _reconciler(store, tiler, coordinator=None, *, binding=None) -> Reconciler:
     coordinator = coordinator if coordinator is not None else make_coordinator(store)
-    binding = binding if binding is not None else FakeBinding()
-    enroller = Enroller(store, coordinator, tiler, retriever or FakeRetriever(), EnrollSettings(batch_size=16))
+    enroller = Enroller(store, coordinator, tiler, FakeRetriever(), EnrollSettings(batch_size=16))
 
-    return Reconciler(store, coordinator, tiler, enroller, binding, ReconcileSettings(self_heal=self_heal, interval_sec=0)).run()
-
-
-def _enrolled_docs(store) -> list[str]:
-    return sorted({p["doc_id"] for u in store.upserts for p in u["payloads"]})
+    return Reconciler(store, coordinator, tiler, enroller, binding if binding is not None else FakeBinding())
 
 
-# ---------------------------------------------------------------------------
-# Qdrant ⊆ Tiler
-# ---------------------------------------------------------------------------
-
-def test_reconcile_deletes_dangling_points():
-    store, tiler = FakeStore(), FakeTiler()
-    store._doc_ids = {"kept", "dangling"}                       # dangling has no tiler doc
-    tiler.stored = [_doc("kept")]
-
-    asyncio.run(_reconcile(store, tiler))
-
-    assert "dangling" in store.deletes
-    assert "kept" not in store.deletes
-
-
-def test_reconcile_deletes_points_of_quarantined_docs():
-    store, tiler = FakeStore(), FakeTiler()
-    store._doc_ids = {"kept", "quarantined", "reenrolling"}
-    tiler.stored = [
-        _doc("kept"),
-        _doc("quarantined", quarantined=True),
-        _doc("reenrolling", quarantined=True),
-    ]
-    coordinator = make_coordinator(store)
-
-    async def go():
-        async with coordinator.enrolling("reenrolling"):       # a re-enroll is lifting it
-            await _reconcile(store, tiler, coordinator)
-
-    asyncio.run(go())
-
-    assert store.deletes == ["quarantined"]
-
-
-def test_reconcile_runs_only_in_the_leading_process():
-    store, tiler = FakeStore(), FakeTiler()
-    store._doc_ids = {"dangling"}
-    leader = make_coordinator(store)
-    follower = make_coordinator(store, valkey=leader.valkey)
-
-    asyncio.run(_reconcile(store, tiler, leader))
-    store.deletes.clear()
-    store._doc_ids = {"dangling"}
-
-    asyncio.run(_reconcile(store, tiler, follower))
-
-    assert store.deletes == []                                          # the leader's to do
+def _pass(store, tiler, coordinator=None, **kwargs):
+    """One pass over the serving collection; what it reports."""
+    return asyncio.run(_reconciler(store, tiler, coordinator, **kwargs).reconcile())
 
 
 # ---------------------------------------------------------------------------
-# abandoned enrolls
+# what the tiler no longer serves goes
 # ---------------------------------------------------------------------------
-
-def test_an_abandoned_enroll_is_finished_from_the_stored_tiles():
+def test_points_of_docs_the_tiler_no_longer_serves_are_deleted():
     store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("doc-a", 2, enrolled_at=0)]
+    store.hold("kept", 1)
+    store.hold("gone", 2)                                               # deleted in the tiler
+    store.hold("quarantined", 1)                                        # its tiles answer 410
+    store.hold("unfinished", 0, unmarked=3)                             # points of an ingest the tiler dropped
+    tiler.stored = [_doc("kept", 1), _doc("quarantined", 1, quarantined=True)]
 
-    asyncio.run(_reconcile(store, tiler))
+    done = _pass(store, tiler)
 
-    assert tiler.doc_stream_calls == ["doc-a"]                          # the tiler's stream of the stored doc
-    assert tiler.get_tile_calls == []                                   # not tile by tile
-
-    assert len(store.upserts) == 1
-    up = store.upserts[0]
-    assert up["ids"] == [point_id("doc-a", 0), point_id("doc-a", 1)]    # an enroll: the same ids
-    assert set(up["payloads"][0]) == {"doc_id", "tile_num", "image_hash", "render_version"}
-    assert up["collection"] == "c__v1"                                  # pinned to the serving one
-
-    marks = [patch["virag_enrolled_at"] for doc_id, patch in tiler.metadata_patches if doc_id == "doc-a"]
-    assert marks[0] == 0 and marks[-1] > 0                              # pending, then promoted
-    assert store.deletes == ["doc-a"]                                   # its partial points cleared first
+    assert store.indexed() == {"kept": 1}
+    assert sorted(store.deletes) == ["gone", "quarantined", "unfinished"]
+    assert set(store.delete_collections) == {"c__v1"}                   # the serving collection, by its own name
+    assert (done.deleted, done.indexed, done.listed, done.wanted) == (3, 0, 2, 1)
+    assert store.upserts == []
 
 
-def test_a_pending_doc_is_abandoned_whatever_its_age():
-    """No age to wait out: pending and held by nobody means its enroll is over."""
+def test_a_doc_that_came_back_before_it_was_held_keeps_its_points():
+    """Gone from the tiler when the pass looked, enrolled again by the time the pass
+    held it: the points are the new enroll's."""
     store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("just-failed", 1, enrolled_at=0)]
-
-    asyncio.run(_reconcile(store, tiler))
-
-    assert _enrolled_docs(store) == ["just-failed"]
-
-
-def test_reconcile_leaves_a_document_being_enrolled_to_its_enroll():
-    """Neither its points (dangling as the listing saw them) nor its pending mark are
-    reconcile's to touch while an enroll holds the document."""
-    store, tiler = FakeStore(), FakeTiler()
-    store._doc_ids = {"dangling", "enrolling"}                  # neither is in the tiler's listing
-    tiler.pending = [_doc("enrolling", 1, enrolled_at=0), _doc("abandoned", 1, enrolled_at=0)]
-    coordinator = make_coordinator(store)
-    other = make_coordinator(store, valkey=coordinator.valkey)
-
-    async def go():
-        async with other.enrolling("enrolling"):
-            await _reconcile(store, tiler, coordinator)
-
-    asyncio.run(go())
-
-    assert sorted(store.deletes) == ["abandoned", "dangling"]
-    assert _enrolled_docs(store) == ["abandoned"]
-    assert tiler.doc_stream_calls == ["abandoned"]
-
-
-def test_a_document_taken_after_reconcile_looked_is_left_alone(monkeypatch):
-    """An enroll that takes the document between reconcile's look at the keys and its own
-    attempt: taking it is refused, and nothing of the document is touched."""
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("raced", 1, enrolled_at=0)]
-    coordinator = make_coordinator(store)
-    other = make_coordinator(store, valkey=coordinator.valkey)
+    store.hold("back", 2)
     listing = tiler.docs
+    looks = []
 
-    async def docs(*, filters=None):
-        if filters:
-            coordinator.valkey.values["enroll:raced"] = (other.token, None)   # taken meanwhile
-        return await listing(filters=filters)
+    async def docs():
+        looks.append(len(looks))
+
+        if len(looks) == 2:                                             # the look taken with the document held
+            tiler.stored = [_doc("back", 2)]
+
+        return await listing()
 
     tiler.docs = docs
 
-    asyncio.run(_reconcile(store, tiler, coordinator))
+    done = _pass(store, tiler)
 
-    assert store.deletes == [] and store.upserts == [] and tiler.metadata_patches == []
+    assert store.deletes == [] and store.indexed() == {"back": 2}
+    assert done.deleted == 0 and len(looks) == 2
 
 
-def test_nothing_is_embedded_into_a_collection_another_retriever_built(caplog):
-    """Finishing an abandoned enroll would put this retriever's vectors next to the
-    other's; what the tiler no longer holds is still cleaned out."""
+def test_the_points_of_a_doc_being_enrolled_are_not_deleted():
     store, tiler = FakeStore(), FakeTiler()
-    store._doc_ids = {"dangling"}
-    tiler.pending = [_doc("abandoned", 1, enrolled_at=0)]
-
-    asyncio.run(_reconcile(store, tiler, binding=FakeBinding(fits=False)))
-
-    assert store.deletes == ["dangling"]
-    assert store.upserts == [] and tiler.doc_stream_calls == []
-    assert any("another retriever" in record.message for record in caplog.records)
-
-
-def test_a_document_of_a_dead_process_is_abandoned():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("orphan", 1, enrolled_at=0)]
+    store.hold("coming-back", 0, unmarked=1)                            # its ingest has begun: the tiler lists it incomplete
+    tiler.stored = [_doc("coming-back", 3, complete=False)]
     coordinator = make_coordinator(store)
-    dead = make_coordinator(store, valkey=coordinator.valkey)
-    coordinator.valkey.values["enroll:orphan"] = (dead.token, None)
-    coordinator.valkey.expire(lease_key(dead))                          # it died mid-enroll
-
-    asyncio.run(_reconcile(store, tiler, coordinator))
-
-    assert _enrolled_docs(store) == ["orphan"]
-
-
-def test_self_heal_is_journaled_by_a_running_revision():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("doc-a", 1, enrolled_at=0)]
-    coordinator = make_coordinator(store)
+    other = make_coordinator(store, valkey=coordinator.valkey)
 
     async def go():
-        await coordinator.acquire_revision()
-        await coordinator.start_journal()
-        await _reconcile(store, tiler, coordinator)
+        async with other.enrolling("coming-back"):
+            return await _reconciler(store, tiler, coordinator).reconcile()
 
-        return await coordinator.journal()
+    done = asyncio.run(go())
 
-    assert asyncio.run(go()) == {"doc-a"}
+    assert store.deletes == [] and done.deleted == 0
 
 
-def test_a_doc_the_tiler_does_not_serve_only_loses_its_partial_points():
+# ---------------------------------------------------------------------------
+# what the collection does not hold whole is indexed from scratch
+# ---------------------------------------------------------------------------
+def test_a_doc_the_collection_lacks_is_indexed_from_the_stored_tiles():
     store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [
-        _doc("incomplete", 0, complete=False, enrolled_at=0),
-        _doc("quarantined", 1, enrolled_at=0, quarantined=True),
-    ]
+    tiler.stored = [_doc("new", 3)]
 
-    asyncio.run(_reconcile(store, tiler))
+    done = _pass(store, tiler)
 
-    assert sorted(store.deletes) == ["incomplete", "quarantined"]       # partial cleared
-    assert store.upserts == [] and tiler.doc_stream_calls == []         # left for a re-enroll
-    assert tiler.metadata_patches == []
+    assert store.indexed() == {"new": 3}
+    assert tiler.get_tile_calls == [("new", 0), ("new", 1), ("new", 2)]
+    assert all(upsert["collection"] == "c__v1" for upsert in store.upserts)
+    assert tiler.metadata_patches == []                                 # nothing is noted in the tiler
+    assert (done.indexed, done.failed, done.settled) == (1, frozenset(), False)
 
 
-def test_a_doc_enrolled_after_reconcile_listed_it_keeps_its_points():
-    """Listed pending while its enroll ran (taken after reconcile looked at the keys),
-    enrolled by the time reconcile came to it: its points are not partial any more."""
+@pytest.mark.parametrize("seen, unmarked", [
+    (1, 0),                                                             # an enroll cut short after a batch
+    (0, 3),                                                             # all written, never marked: its process died
+    (2, 1),                                                             # marked in part
+    (5, 0),                                                             # more than the document has tiles
+])
+def test_a_doc_not_held_whole_is_indexed_from_scratch(seen, unmarked):
     store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("raced", 3, complete=False, enrolled_at=0)]   # its ingest was still rendering
+    store.hold("doc", seen, unmarked=unmarked)
+    tiler.stored = [_doc("doc", 3)]
+
+    done = _pass(store, tiler)
+
+    assert store.deletes == ["doc"]                                     # what was left of it goes first
+    assert store.indexed() == {"doc": 3} and done.indexed == 1
+
+
+def test_a_collection_that_holds_what_the_tiler_holds_is_left_alone():
+    store, tiler = FakeStore(), FakeTiler()
+    store.hold("a", 2)
+    tiler.stored = [_doc("a", 2), _doc("no-tiles", 0), _doc("rendering", 4, complete=False)]
+
+    done = _pass(store, tiler)
+
+    assert done.settled and (done.listed, done.wanted) == (3, 2)
+    assert store.deletes == [] and store.upserts == [] and tiler.get_tile_calls == []
+
+
+def test_a_doc_being_enrolled_is_left_to_its_enroll():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("busy", 2), _doc("free", 1)]                   # both stored, neither indexed yet
+    coordinator = make_coordinator(store)
+    other = make_coordinator(store, valkey=coordinator.valkey)
+
+    async def go():
+        async with other.enrolling("busy"):
+            return await _reconciler(store, tiler, coordinator).reconcile()
+
+    done = asyncio.run(go())
+
+    assert store.indexed() == {"free": 1}
+    assert (done.indexed, done.busy, done.settled) == (1, 1, False)
+    assert ("busy", 0) not in tiler.get_tile_calls
+
+
+def test_a_doc_an_enroll_finished_before_it_was_held_is_not_written_again():
+    """Missing when the pass looked, whole by the time the pass held it: nothing of it
+    is dropped — a search goes on finding it."""
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("raced", 3)]
     listing = tiler.docs
 
-    async def docs(*, filters=None):
-        seen = await listing(filters=filters)
-
-        if filters:
-            tiler.pending, tiler.stored = [], [_doc("raced", 3)]        # the enroll ends right after the listing
+    async def docs():
+        seen = await listing()
+        store.hold("raced", 3)                                          # its enroll ends right after the look
 
         return seen
 
     tiler.docs = docs
 
-    asyncio.run(_reconcile(store, tiler))
+    done = _pass(store, tiler)
 
     assert store.deletes == [] and store.upserts == []
-    assert tiler.enrolled_calls == ["raced"]
+    assert store.indexed() == {"raced": 3} and done.indexed == 0
 
 
-def test_self_heal_off_only_clears_partial_points():
+def test_a_doc_of_a_dead_process_is_indexed():
     store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("doc-a", 2, enrolled_at=0)]
-
-    asyncio.run(_reconcile(store, tiler, self_heal=False))
-
-    assert store.deletes == ["doc-a"]
-    assert store.upserts == [] and tiler.metadata_patches == []
-
-
-def test_a_failed_self_heal_leaves_the_doc_pending_and_goes_on():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("bad", 2, enrolled_at=0), _doc("good", 1, enrolled_at=0)]
-    tiler.fail_tiles = {("bad", 1)}                                     # its stream breaks mid-way
+    store.hold("orphan", 0, unmarked=1)
+    tiler.stored = [_doc("orphan", 2)]
     coordinator = make_coordinator(store)
+    dead = make_coordinator(store, valkey=coordinator.valkey)
+    coordinator.valkey.values["enroll:orphan"] = (dead.token, None)
+    coordinator.valkey.expire(lease_key(dead))                          # it died mid-enroll
 
-    asyncio.run(_reconcile(store, tiler, coordinator))
+    done = _pass(store, tiler, coordinator)
 
-    assert store.deletes == ["bad", "bad", "good"]                      # bad: cleared, then rolled back
-    assert all(patch["virag_enrolled_at"] == 0 for doc_id, patch in tiler.metadata_patches if doc_id == "bad")
-    assert _enrolled_docs(store) == ["good"]                            # the pass went on
-    assert not any(name.startswith("enroll:") for name in coordinator.valkey.values)   # both released
+    assert store.indexed() == {"orphan": 2} and done.busy == 0
 
 
-def test_a_refused_stream_fails_only_its_doc():
+def test_a_doc_that_cannot_be_indexed_stays_out_of_the_search_and_the_rest_go_on():
     store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [_doc("gone", 1, enrolled_at=0), _doc("good", 1, enrolled_at=0)]
-    stream = tiler.doc_stream
+    tiler.stored = [_doc("bad", 2), _doc("good", 1)]
+    tiler.fail_tiles = {("bad", 1)}
 
-    def doc_stream(doc_id):
-        if doc_id == "gone":
-            return _refused()
+    done = _pass(store, tiler)
 
-        return stream(doc_id)
+    assert store.indexed() == {"good": 1}                               # no point of "bad" is seen
+    assert (done.indexed, done.failed) == (1, frozenset({"bad"}))
 
-    async def _refused():
-        raise ApiError(status_code=503, message="Upstream failed", details={"upstream_status": 404})
-        yield  # pragma: no cover - makes this an async generator
 
-    tiler.doc_stream = doc_stream
+def test_the_documents_are_held_a_batch_at_a_time_and_released(monkeypatch):
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc(f"doc-{n}", 1) for n in range(5)]
+    reconciler = _reconciler(store, tiler)
+    monkeypatch.setattr(Reconciler, "BATCH", 2)
+    held = []
+    holding = reconciler.coordinator.holding
 
-    asyncio.run(_reconcile(store, tiler))
+    def watching(doc_ids):
+        held.append(sorted(doc_ids))
 
-    assert _enrolled_docs(store) == ["good"]
-    assert store.deletes == ["good"]                                    # nothing of `gone` was begun
+        return holding(held[-1])
+
+    reconciler.coordinator.holding = watching
+
+    done = asyncio.run(reconciler.reconcile())
+
+    assert [len(batch) for batch in held] == [2, 2, 1]
+    assert store.indexed() == {f"doc-{n}": 1 for n in range(5)} and done.indexed == 5
+    assert asyncio.run(reconciler.coordinator.enrolling_now()) == {}
+
+
+# ---------------------------------------------------------------------------
+# the binding, the lead, another collection
+# ---------------------------------------------------------------------------
+def test_a_pass_touches_nothing_when_the_binding_does_not_hold(caplog):
+    """On another tiler volume every point would look orphaned; by another retriever's
+    vectors nothing may be added."""
+    store, tiler = FakeStore(), FakeTiler()
+    store.hold("would-be-deleted", 2)
+    tiler.stored = [_doc("would-be-indexed", 1)]
+    binding = FakeBinding()
+    binding.refusal = "the tiler serves volume vol-2 now"
+
+    done = _pass(store, tiler, binding=binding)
+
+    assert done.refused == "the tiler serves volume vol-2 now" and not done.settled
+    assert store.deletes == [] and store.upserts == []
+    assert any("nothing is touched" in record.message for record in caplog.records)
+
+
+def test_the_periodic_pass_runs_only_in_the_leading_process_and_every_process_checks_the_binding():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("new", 1)]
+    a = make_coordinator(store)
+    b = make_coordinator(store, valkey=a.valkey)
+    binding_a, binding_b = FakeBinding(), FakeBinding()
+
+    async def go():
+        await _reconciler(store, tiler, a, binding=binding_a).run()     # takes the lead and indexes
+        await _reconciler(store, tiler, b, binding=binding_b).run()     # led by another process
+
+    asyncio.run(go())
+
+    assert store.indexed() == {"new": 1} and len(store.upserts) == 1
+    assert binding_a.checked == [None] and binding_b.checked == [None]
+
+
+def test_a_build_is_filled_without_holding_anything():
+    """A collection nobody else reads or writes: every document is indexed into it,
+    those being enrolled elsewhere too — their tiles are in the tiler all the same."""
+    store, tiler = FakeStore(), FakeTiler()
+    store.hold("serving-only", 1)                                       # the serving collection is not looked at
+    tiler.stored = [_doc("a", 2), _doc("b", 1)]
+    coordinator = make_coordinator(store)
+    other = make_coordinator(store, valkey=coordinator.valkey)
+    binding = FakeBinding()
+
+    async def go():
+        async with other.enrolling("a"):
+            done = await _reconciler(store, tiler, coordinator, binding=binding).reconcile(collection="c__v2")
+
+            return done, await coordinator.enrolling_now()
+
+    done, held = asyncio.run(go())
+
+    assert store.indexed("c__v2") == {"a": 2, "b": 1} and store.indexed() == {"serving-only": 1}
+    assert (done.indexed, done.busy) == (2, 0)
+    assert held == {"a": other.token}                                   # nothing taken by the pass
+    assert binding.checked == ["c__v2"]
+
+
+def test_a_tiler_that_cannot_be_listed_fails_the_pass_before_anything_is_deleted():
+    store, tiler = FakeStore(), FakeTiler()
+    store.hold("a", 1)
+
+    async def down():
+        raise ApiError(status_code=503, message="Cannot reach the tiler")
+
+    tiler.docs = down
+
+    with pytest.raises(ApiError):
+        _pass(store, tiler)
+
+    assert store.deletes == [] and store.indexed() == {"a": 1}

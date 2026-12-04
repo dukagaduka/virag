@@ -123,8 +123,8 @@ services:
 
     # Coordination of virag processes only (leases, writers, the revision lock); no
     # port is published — virag reaches it inside the network. valkey.conf holds the
-    # password (requirepass) and AOF, which keeps a journal of an in-flight revision
-    # across a short Valkey restart.
+    # password (requirepass) and AOF, which keeps the leases and the locks across a
+    # short Valkey restart. Nothing kept there is the record of any work.
     command: ["valkey-server", "/usr/local/etc/valkey/valkey.conf"]
     volumes:
       - ./configs/valkey.conf:/usr/local/etc/valkey/valkey.conf:ro

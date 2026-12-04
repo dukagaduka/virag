@@ -132,8 +132,8 @@ def test_models_route_needs_the_user_key(make_client):
 # TILER_API_KEY
 # ---------------------------------------------------------------------------
 
-# What a ready tiler answers every route of the check with: /schema/metadata reads `fields`.
-_READY = {"status": "ready", "fields": [{"key": "name", "type": "text"}, {"key": "virag_enrolled_at", "type": "number"}]}
+# What a ready tiler answers every route of the check with.
+_READY = {"status": "ready"}
 
 
 def _tiler(api_key: str = "") -> TilerClient:
@@ -146,7 +146,7 @@ def test_tiler_key_is_sent_and_checked():
 
     _run(tiler.check_connection())
 
-    assert [r.url.path for r in seen] == ["/readyz", "/info", "/schema/metadata"]
+    assert [r.url.path for r in seen] == ["/readyz", "/info"]
     assert all(r.headers["authorization"] == "Bearer t-key" for r in seen)
 
 

@@ -151,7 +151,7 @@ def test_enroll_bad_metadata_json_is_422(make_client):
     assert store.upserts == []
 
 
-def test_enroll_marks_pending_then_promotes(make_client):
+def test_enroll_gives_the_metadata_to_the_tiler_and_marks_the_points(make_client):
     client, store, _, tiler = _client(make_client)
 
     r = client.post(
@@ -163,11 +163,8 @@ def test_enroll_marks_pending_then_promotes(make_client):
     assert r.status_code == 200
     assert store.deletes == ["doc-a"]                                # cleared prior partial on start
     assert store.completed == [(["doc-a"], "c__v1")]                 # visible to a search from here, whole
-    # first patch marks pending (enrolled_at 0), last patch promotes (enrolled_at > 0)
-    assert tiler.metadata_patches[0][1]["virag_enrolled_at"] == 0
-    assert tiler.metadata_patches[-1][1]["virag_enrolled_at"] > 0
-    # the metadata lives in the tiler: the pending patch carries it, so a re-enroll updates it
-    assert tiler.metadata_patches[0][1]["name"] == "Report A"
+    # the metadata lives in the tiler, and nothing of virag's own does: one patch, the upload's metadata
+    assert tiler.metadata_patches == [("doc-a", {"name": "Report A"})]
 
 
 def test_enroll_streams_in_batches(make_client):
@@ -240,8 +237,7 @@ def test_enroll_rolls_back_on_upsert_failure(make_client):
 
     assert r.status_code == 500
     assert store.deletes == ["doc-a", "doc-a"]                        # start clear + rollback
-    # pending is never promoted on failure — no patch sets a non-zero enrolled_at
-    assert all(p[1].get("virag_enrolled_at") == 0 for p in tiler.metadata_patches)
+    assert store.completed == [] and store.indexed() == {}            # nothing a search could see
 
 
 def test_enroll_writes_into_the_collection_pinned_at_begin(make_client):
@@ -349,7 +345,7 @@ def test_a_failed_enroll_that_lost_the_document_deletes_nothing(make_client):
     assert _held(client) == {"doc-a": other.token}
 
 
-def test_enroll_that_cannot_mark_pending_keeps_existing_points(make_client):
+def test_enroll_that_cannot_give_the_metadata_keeps_existing_points(make_client):
     client, store, _, tiler = _client(make_client)
 
     async def unavailable(doc_id, patch):
@@ -364,12 +360,15 @@ def test_enroll_that_cannot_mark_pending_keeps_existing_points(make_client):
     assert _held(client) == {}
 
 
-def test_an_ingest_that_failed_before_the_pending_mark_answers_with_its_own_error(make_client):
-    """A document the tiler cannot read is dropped right after `Begin`: the mark finds no
+def test_an_ingest_that_failed_before_the_metadata_patch_answers_with_its_own_error(make_client):
+    """A document the tiler cannot read is dropped right after `Begin`: the patch finds no
     doc (404), and the stream says why."""
     client, store, _, tiler = _client(make_client)
 
     async def failed_at_once(body, **_):
+        async for _chunk in body:                                       # the form has gone by: its metadata is known
+            pass
+
         yield Begin(doc_id="doc-a", doc_type="PDF", render_version="rv-test")
         raise ApiError(status_code=502, message="tiler stream error: cannot open PDF", details={"tiler_code": "DECODE_FAILED"})
 
@@ -386,7 +385,7 @@ def test_an_ingest_that_failed_before_the_pending_mark_answers_with_its_own_erro
     assert store.deletes == [] and _held(client) == {}                 # nothing was begun here
 
 
-def test_a_doc_gone_from_the_tiler_while_its_stream_goes_on_fails_the_mark(make_client):
+def test_a_doc_gone_from_the_tiler_while_its_stream_goes_on_fails_the_patch(make_client):
     client, store, _, tiler = _client(make_client)                     # e.g. deleted from the tiler meanwhile
 
     async def dropped(doc_id, patch):
@@ -420,7 +419,7 @@ def test_batches_cross_document_boundaries():
     assert len(store.upserts) == 2                                      # two full batches, not three
     assert all(u["collection"] == "c__v2" for u in store.upserts)
     assert store.completed == [(["a", "b", "c"], "c__v2")]              # marked once the pass wrote them whole
-    assert tiler.metadata_patches == []                                 # a build touches no markers
+    assert tiler.metadata_patches == []                                 # a bulk write tells the tiler nothing
 
 
 def test_failed_batch_is_retried_and_only_the_bad_doc_fails():
@@ -438,7 +437,7 @@ def test_failed_batch_is_retried_and_only_the_bad_doc_fails():
 # ---------------------------------------------------------------------------
 # the mark: a search sees a document whole or not at all
 # ---------------------------------------------------------------------------
-def test_the_points_are_marked_after_the_last_of_them_is_written_and_before_the_promotion(make_client):
+def test_the_points_are_marked_once_the_last_of_them_is_written(make_client):
     client, store, _, tiler = _client(make_client, n_tiles=3, batch_size=1)
     order = []
 
@@ -453,13 +452,13 @@ def test_the_points_are_marked_after_the_last_of_them_is_written_and_before_the_
         await mark(doc_ids, collection=collection)
 
     async def patching(doc_id, body):
-        order.append("pending" if body["virag_enrolled_at"] == 0 else "promoted")
+        order.append("metadata")
         await patch(doc_id, body)
 
     store.upsert, store.mark_completed, tiler.patch_metadata = upserting, marking, patching
 
     assert _enroll(client).status_code == 200
-    assert order == ["pending", "upsert", "upsert", "upsert", "mark", "promoted"]
+    assert order == ["metadata", "upsert", "upsert", "upsert", "mark"]  # and nothing after: the mark is the end
 
 
 def test_an_enroll_that_fails_marks_nothing(make_client):
@@ -479,7 +478,7 @@ def test_an_enroll_that_fails_marks_nothing(make_client):
     assert store.deletes == ["doc-a", "doc-a"]                          # cleared at the start, rolled back at the end
 
 
-def test_an_enroll_that_cannot_mark_is_rolled_back_and_not_promoted(make_client):
+def test_an_enroll_that_cannot_mark_is_rolled_back(make_client):
     client, store, _, tiler = _client(make_client)
 
     async def failing(doc_ids, *, collection=None):
@@ -489,7 +488,7 @@ def test_an_enroll_that_cannot_mark_is_rolled_back_and_not_promoted(make_client)
 
     assert _enroll(client).status_code == 503
     assert store.deletes == ["doc-a", "doc-a"]
-    assert all(patch["virag_enrolled_at"] == 0 for _, patch in tiler.metadata_patches)
+    assert store.indexed() == {}
 
 
 def test_a_build_does_not_mark_the_doc_that_failed():
@@ -502,71 +501,6 @@ def test_a_build_does_not_mark_the_doc_that_failed():
     assert failed == {"bad"}
     assert [doc_id for doc_ids, _ in store.completed for doc_id in doc_ids] == ["good"]
     assert {collection for _, collection in store.completed} == {"c__v2"}
-
-
-# ---------------------------------------------------------------------------
-# drop: the points of a document left unfinished
-# ---------------------------------------------------------------------------
-def test_drop_takes_the_points_of_a_pending_doc_and_of_one_the_tiler_does_not_hold():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.pending = [tiler_doc("pending", 2, enrolled_at=0)]
-    enroller = _enroller(store, tiler, batch_size=16)
-
-    async def go():
-        return [await enroller.drop("pending"), await enroller.drop("gone")]
-
-    assert asyncio.run(go()) == [True, True]
-    assert store.deletes == ["pending", "gone"]
-    assert set(store.delete_collections) == {"c__v1"}                   # the serving collection
-
-
-def test_drop_leaves_the_points_of_an_enrolled_doc():
-    """Whoever asked saw it unfinished in a listing; an enroll has finished it since."""
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [tiler_doc("enrolled", 2)]
-    enroller = _enroller(store, tiler, batch_size=16)
-
-    assert asyncio.run(enroller.drop("enrolled")) is False
-    assert store.deletes == []
-
-
-def test_drop_asks_the_tiler_with_the_document_held():
-    store, tiler = FakeStore(), FakeTiler()
-    enroller = _enroller(store, tiler, batch_size=16)
-    held = []
-
-    async def enrolled(doc_id):
-        held.append(await enroller.coordinator.holds_enroll(doc_id))
-
-        return False
-
-    tiler.enrolled = enrolled
-
-    asyncio.run(enroller.drop("doc-a"))
-
-    assert held == [True]
-    assert asyncio.run(enroller.coordinator.enrolling_now()) == {}      # and released after
-
-
-def test_drop_that_cannot_ask_the_tiler_deletes_nothing_and_releases_the_document():
-    store, tiler = FakeStore(), FakeTiler()
-    enroller = _enroller(store, tiler, batch_size=16)
-
-    async def enrolled(doc_id):
-        raise ApiError(status_code=503, message="Cannot reach the tiler")
-
-    tiler.enrolled = enrolled
-
-    async def go():
-        try:
-            await enroller.drop("doc-a")
-
-        except ApiError as e:
-            return e.status_code, await enroller.coordinator.enrolling_now()
-
-    assert asyncio.run(go()) == (503, {})
-    assert store.deletes == []
-
 
 
 # ---------------------------------------------------------------------------

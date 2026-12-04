@@ -159,15 +159,18 @@ memory, so arbitrarily large documents (e.g. a 920-page PDF) enroll fully withou
 a render timeout. The request/response contract above is unchanged. A chat never finds
 a part of a document: the points are written unseen and become visible to the search all
 at once, when the last of them is in — a `200` means the whole document is searchable. On
-any failure mid-enroll the document's partial points are rolled back out of Qdrant. A document the
-tiler already held stays there, marked pending, and the next
-[reconcile](ARCHITECTURE.md) pass enrolls it again from the tiler's stored tiles; a new
-one the tiler drops itself, since its ingest never committed. Enrolling
+any failure mid-enroll the document's partial points are rolled back out of Qdrant. What
+the answer was not `200` for is not confirmed: a new document whose ingest never
+committed the tiler drops itself, and it is nowhere; a document the tiler did take — it
+held it already, or virag failed after the tiler was done — is in the corpus, and the
+next [reconcile](ARCHITECTURE.md) pass indexes it from the tiler's stored tiles (at the
+latest `VIRAG_RECONCILE_INTERVAL_SEC` later). Sending the same upload again is safe and
+answers for certain. Enrolling
 bytes the tiler already holds does not render them again; the `metadata` sent with the
 enroll is merged into the document's metadata in the tiler.
 
 **One enroll of a document at a time.** While a document is being enrolled — by
-`/enroll` on any virag process, or by reconcile's self-heal — another enroll of the
+`/enroll` on any virag process, or indexed by a reconcile pass — another enroll of the
 same document (the same bytes, whatever the name) answers `409 ENROLL_IN_PROGRESS` and
 changes nothing; retry once the first is done. A process that died mid-enroll holds its
 documents for up to `VIRAG_PROCESS_TTL_SEC` more.
@@ -201,10 +204,11 @@ virag starts it by itself when it starts against a collection embedded from anot
 not periodic maintenance — with nothing changed it would recompute the same vectors.
 
 virag serves through a stable Qdrant **alias**; `/revision` builds a new physical
-collection alongside the live one, re-embeds every *complete* tiler doc into it, then
+collection alongside the live one, indexes every *complete* tiler doc into it, then
 **atomically** repoints the alias. The live collection keeps serving the entire time.
-Enrolls that happen meanwhile are journaled and synced into the new collection right
-after the swap. If any document still fails after a retry, the alias is **not** swapped
+What is enrolled meanwhile lands in the live collection and in the tiler; the new
+collection is compared with the tiler once more before the swap and once after it, and
+what it lacks is indexed. If any document still fails after a retry, the alias is **not** swapped
 and the old collection keeps serving. The replaced collection is kept for
 [`/revision/rollback`](#post-revisionrollback) until the next revision.
 
@@ -244,12 +248,13 @@ process (it is kept in Valkey):
 
 `state` is `idle` (no job yet), `running` (`phase`: `building`, then `syncing` after the
 swap; a rollback: `repointing`, then `syncing`), `succeeded`, `degraded` (swapped, but
-some journaled docs failed to sync — listed in `sync_failed_doc_ids`; they stay pending,
-and reconcile enrolls them again), or `failed` (`error`, and `failed_doc_ids` when the
-alias was not swapped).
+the pass that followed could not index some docs — listed in `sync_failed_doc_ids` — or
+was refused, `error`; they stay out of the search until a reconcile pass indexes them),
+or `failed` (`error`, and `failed_doc_ids` when the alias was not swapped). `synced` is
+how many documents the pass after the alias move indexed.
 
 **A job is failed only before it moved the alias.** From the swap (a rollback's repoint)
-on, what is left — waiting for the enrolls in flight, syncing the journaled documents —
+on, what is left — waiting for the enrolls in flight, the reconcile pass over the collection now serving —
 is always finished: if the process running it dies, is shut down, or a backend fails
 it, the status stays `running` (with `interrupted: "<the error>"` in the last case) and
 a live virag process picks the job up at startup or at its next reconcile interval,
@@ -261,8 +266,8 @@ nothing is picked up between restarts.
 ## `POST /revision/rollback`
 
 Repoint the alias back to the collection the last revision replaced, drop the abandoned
-one once the enrolls still writing into it are done, and re-sync the documents enrolled
-since the swap. Background, like `/revision`
+one once the enrolls still writing into it are done, and bring the restored one to what
+the tiler holds now — index what was enrolled since the swap, delete what was deleted. Background, like `/revision`
 (`202`; `409` while a job runs or when there is no previous collection). Revert the
 retriever configuration first — the old collection holds the old model's vectors (a
 vector-size mismatch is refused), and a rollback to a collection built by another

@@ -96,8 +96,8 @@ RECONCILE_LEADER = Gauge("virag_reconcile_leader", "1 while this process leads r
 RECONCILE_SECONDS = Histogram("virag_reconcile_seconds", "Wall time of a reconcile pass this process led", buckets=SECONDS)
 RECONCILE_DOCS = Counter(
     "virag_reconcile_docs_total",
-    "Documents a reconcile pass acted on: dangling | quarantined (points deleted) | "
-    "healed (enrolled again) | dropped (left for a re-enroll) | failed",
+    "Documents a reconcile pass acted on: deleted (the tiler no longer serves them) | "
+    "indexed (from scratch, from the stored tiles) | busy (left to the enroll holding them) | failed",
     ["action"],
 )
 
@@ -110,7 +110,8 @@ REVISION_JOBS = Counter(
 )
 REVISION_DOCS = Counter(
     "virag_revision_docs_total",
-    "Documents of this process's jobs: reembedded | reembed_failed | skipped | synced | sync_failed",
+    "Documents of this process's jobs: reembedded (into the build) | reembed_failed | "
+    "skipped (the tiler cannot serve them) | synced (indexed after the alias move) | sync_failed",
     ["result"],
 )
 

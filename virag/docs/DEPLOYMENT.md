@@ -130,13 +130,11 @@ proxy) in front of virag wherever its port is reachable beyond a trusted network
 
 ## Tiler metadata schema
 
-virag stamps enroll-lifecycle markers on the tiler's indexed metadata and reconcile
-searches them, so the tiler must declare **two** indexed fields:
-`name` (text) and `virag_enrolled_at` (number). The Compose
-file mounts `deploy/service/tiler_metadata_schema.yaml` into the tiler at
-`/config/metadata_schema.yaml` for exactly this. At startup virag reads the tiler's
-`GET /schema/metadata` and **refuses to boot** (fatal) if either is missing or
-wrong-typed — so keep this schema in sync with the tiler.
+virag keeps nothing of its own in the tiler's metadata: a document's metadata there is
+what its upload came with, the `name` above all. The Compose file mounts
+`deploy/service/tiler_metadata_schema.yaml` into the tiler at
+`/config/metadata_schema.yaml`; it declares `name` (text), so that documents can be
+searched by name in the tiler's own API.
 
 ## Image
 
@@ -209,7 +207,7 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   | `virag_backend_seconds{backend,op}`, `virag_backend_unavailable_total{backend,op}` | Qdrant and Valkey operations. |
   | `virag_lease_renew_failures_total` | Heartbeats that could not renew the process's lease. |
   | `virag_enrolls_total{result}`, `virag_enroll_points_total`, `virag_enroll_seconds` | Enrolls: `enrolled`, `refused`, `in_progress`, `failed`. |
-  | `virag_reconcile_leader`, `virag_reconcile_seconds`, `virag_reconcile_docs_total{action}` | Reconcile: who leads, how long a pass takes, `dangling` / `quarantined` / `healed` / `dropped` / `failed` docs. |
+  | `virag_reconcile_leader`, `virag_reconcile_seconds`, `virag_reconcile_docs_total{action}` | Reconcile: who leads, how long a pass takes, docs `deleted` (the tiler no longer serves them), `indexed` (from scratch, from the stored tiles), `busy` (left to the enroll holding them), `failed`. |
   | `virag_revision_running{kind}`, `virag_revision_jobs_total{kind,state}`, `virag_revision_docs_total{result}` | Revision and rollback jobs of this process. |
   | `process_*`, `python_gc_*` | Memory, CPU and file descriptors of the process. |
 - **Logs** — structured lines to stdout at `LOG_LEVEL` (default `INFO`):
@@ -229,8 +227,8 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   30 s` / `reranker answers again` (warnings) around the rest a failing reranker is
   given, `integrity:` warnings when a tile's
   hash doesn't match its Qdrant payload, and `reconcile:` lines when a pass deletes
-  dangling or quarantined docs' Qdrant points, finds abandoned enrolls, or self-heals
-  a doc.
+  the points of docs the tiler no longer serves, indexes docs the search did not hold
+  whole, or touches nothing because the collection's binding does not hold.
 
 ## Startup ordering & the retriever model
 

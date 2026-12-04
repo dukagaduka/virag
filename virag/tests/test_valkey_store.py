@@ -81,20 +81,17 @@ def test_an_expired_lease_is_never_renewed_back():
 
 
 @needs_valkey
-def test_json_and_sets_round_trip():
+def test_json_round_trip():
     async def check(store):
         await store.set_json("status", {"state": "running", "n": 1})
-        await store.sadd("journal", "a", "b", "a")
 
         return (
             await store.get_json("status"),
-            await store.smembers("journal"),
             await store.exists_each(["status", "missing"]),
         )
 
     assert _run(check) == (
         {"state": "running", "n": 1},
-        {"a", "b"},
         [True, False],
     )
 

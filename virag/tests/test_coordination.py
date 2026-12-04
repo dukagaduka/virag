@@ -1,5 +1,5 @@
-"""Coordinator over an in-memory Valkey: leases, documents being enrolled and the
-journal, drain, the revision job, the reconcile lead."""
+"""Coordinator over an in-memory Valkey: leases, documents being enrolled or held by a
+reconcile pass, drain, the revision job, the reconcile lead."""
 
 from __future__ import annotations
 
@@ -100,7 +100,7 @@ def test_close_hands_back_the_lease_and_the_reconcile_lead():
 
 
 # ---------------------------------------------------------------------------
-# documents being enrolled, journal, drain
+# documents being enrolled or held, drain
 # ---------------------------------------------------------------------------
 
 def test_enrolling_holds_the_document_pinned_to_the_serving_collection():
@@ -189,46 +189,79 @@ def test_enrolling_now_spans_processes_and_drops_dead_ones():
     assert left == ["enroll:from-a"]                                    # the dead one's key is gone
 
 
-def test_journal_holds_enrolls_in_flight_and_the_ones_starting_after():
+def test_holding_takes_the_free_documents_and_leaves_the_ones_being_enrolled():
     _, a, b = _pair()
 
     async def go():
-        async with b.enrolling("early"):                                # before the job, elsewhere
-            assert await a.acquire_revision() is None
-            await a.start_journal()
+        async with b.enrolling("busy"):                                 # an enroll elsewhere
+            async with a.holding(["free-1", "busy", "free-2"]) as taken:
+                inside = await a.enrolling_now()
 
-            async with b.enrolling("during"):
+        return taken, inside, await a.enrolling_now()
+
+    taken, inside, after = asyncio.run(go())
+
+    assert taken == {"free-1", "free-2"}
+    assert inside == {"free-1": a.token, "free-2": a.token, "busy": b.token}
+    assert after == {}                                                  # released, and the other's left alone
+
+
+def test_a_held_document_refuses_an_enroll_until_it_is_released():
+    _, a, b = _pair()
+
+    async def go():
+        async with a.holding(["doc"]):
+            try:
+                async with b.enrolling("doc"):
+                    return "enrolled under the hold"
+
+            except EnrollInProgress:
                 pass
 
-        return await a.journal()
+        async with b.enrolling("doc"):
+            return "refused, then enrolled"
 
-    assert asyncio.run(go()) == {"early", "during"}
+    assert asyncio.run(go()) == "refused, then enrolled"
 
 
-def test_enrolls_without_a_job_are_not_journaled():
+def test_holding_leaves_a_document_this_process_is_enrolling_itself():
     _, a, _ = _pair()
 
     async def go():
-        async with a.enrolling("no-job"):
-            pass
+        async with a.enrolling("mine"):
+            async with a.holding(["mine", "other"]) as taken:
+                pass
 
-        return await a.journal()
+            return taken, await a.enrolling_now()                       # the enroll still holds its own
 
-    assert asyncio.run(go()) == set()
+    assert asyncio.run(go()) == ({"other"}, {"mine": a.token})
 
 
-def test_start_journal_drops_the_last_jobs():
+def test_holding_releases_what_it_took_when_the_work_fails():
     _, a, _ = _pair()
 
     async def go():
-        await a.acquire_revision()
-        async with a.enrolling("last-job"):
-            pass
-        await a.start_journal()
+        try:
+            async with a.holding(["x", "y"]):
+                raise RuntimeError("the pass failed")
 
-        return await a.journal()
+        except RuntimeError:
+            return await a.enrolling_now()
 
-    assert asyncio.run(go()) == set()
+    assert asyncio.run(go()) == {}
+
+
+def test_holding_takes_over_the_documents_of_a_dead_process():
+    _, a, dead = _pair()
+
+    async def go():
+        a.valkey.values["enroll:orphan"] = (dead.token, None)
+        a.valkey.expire(lease_key(dead))                                # it died mid-enroll
+
+        async with a.holding(["orphan"]) as taken:
+            return taken
+
+    assert asyncio.run(go()) == {"orphan"}
 
 
 def test_drain_waits_for_the_enrolls_in_flight_and_no_later_one():

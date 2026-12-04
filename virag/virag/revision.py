@@ -1,51 +1,48 @@
-"""Corpus revision: re-embed everything into a fresh collection and blue-green swap it in.
+"""Corpus revision: index everything into a fresh collection and blue-green swap it in.
 
 One job at a time across every virag process: a job holds `revision:on` (the
 Coordinator) and any process answers its status; a second request gets 409, and a job
-whose process died is taken over by the next request. Writes that land while it builds
-are not mirrored into the new collection; instead every document being enrolled (by
-/enroll or by self-heal) at the start, or taken meanwhile, is journaled, and the job
-syncs exactly those docs after the swap:
+whose process died is taken over by the next request.
 
-  1. Resolve the serving collection, drop any leftover target, create `<serving>__vN+1`,
-     start the journal.
-  2. Re-embed every complete tiler doc into it (`Enroller.reembed`: a flat tile stream
-     across documents, failed docs retried). Docs still failing abort the job without a swap —
+A revision is reconcile (`Reconciler.reconcile`) given another collection:
+
+  1. Resolve the serving collection, drop any leftover target, create `<serving>__vN+1`
+     and stamp it with what it is built from: the tiler's render_version and this
+     process's retriever (`Binding.stamp`).
+  2. A reconcile pass over it: the collection is empty, so every document the tiler can
+     serve is indexed. Then another: what was enrolled while the first one ran is in the
+     tiler by now, and missing here. Docs still failing abort the job without a swap —
      the old collection keeps serving.
-  3. Enforce `Qdrant ⊆ Tiler` on the new collection, stamp it with the tiler's
-     render_version, check the job is still this process's, then swap the alias. The
-     replaced collection is retained as the rollback target; whoever takes a document
-     from now on writes into the new one.
-  4. Read the journal, wait (up to VIRAG_REVISION_DRAIN_TIMEOUT_SEC) for the enrolls in
-     flight: one of them may still be writing into the old collection.
-  5. Sync the journaled docs into the new collection — each enrolled again from the
-     tiler's stored tiles, by the Enroller — and enforce the invariant once more.
+  3. Check the job is still this process's and the tiler still renders what the build
+     was made from, then swap the alias. The replaced collection is retained as the
+     rollback target; whoever takes a document from now on writes into the new one.
+  4. Wait (up to VIRAG_REVISION_DRAIN_TIMEOUT_SEC) for the enrolls in flight: one of them
+     may still be writing into the old collection.
+  5. A reconcile pass over the collection now serving: whatever was enrolled into the
+     old one since step 2 is in the tiler and not here, and is indexed.
 
 A job that stops before it moved the alias leaves the serving collection as it was: the
 next request starts from scratch. One that stops after — during steps 4 and 5, or the
-same stretch of a rollback, because its process died, was shut down, or a backend
-failed it — has left the alias on a collection that lacks the journaled docs. Its
-status stays `running`, and any live process finishes it (`resume_orphaned`, at startup
-and on the reconcile interval) from what the job published and Valkey kept: the
-journal, the collections' names, a rollback's `retired_at`.
+same stretch of a rollback — has left the alias on a collection that lacks a few
+documents; its status stays `running`, and any live process finishes it
+(`resume_orphaned`, at startup and on the reconcile interval). Nothing but the names of
+the collections is needed for that: what is missing is found by looking.
 
 A collection is bound to the render_version its tiles were embedded from (collection
 metadata; every point carries it too, and chat refuses a tile the tiler now renders by
 another one): a revision starts only while the tiler is serving, and aborts without a
 swap if the tiler's render_version changed meanwhile. It is how virag follows a new
-tiler render (by POST /revision, or at startup with VIRAG_REVISION_ON_RENDER_MISMATCH)
-and how a new retriever model is rolled out.
+tiler render (by POST /revision, or at startup with VIRAG_REVISION_ON_RENDER_MISMATCH).
 
 A collection is bound as well to the retriever that embedded it, by its signature
-(`Binding`): a revision is how a collection another retriever built is replaced — the
-build carries the signature of the retriever that made it — and so how a new retriever
-model is rolled out.
+(`Binding`): a revision is how a collection another retriever built is replaced, and so
+how a new retriever model is rolled out.
 
 A rollback repoints the alias to the retained collection, waits for the enrolls in
-flight (they may be writing into the abandoned one), drops it and syncs the docs
-enrolled since the retained one was retired;
-it is refused when that collection was embedded from another render_version than the
-tiler's, or by another retriever than the one configured now.
+flight (they may be writing into the abandoned one), drops it and runs a reconcile pass
+over the restored one — what was enrolled, or deleted, since it stopped serving. It is
+refused when that collection was embedded from another render_version than the tiler's,
+or by another retriever than the one configured now.
 """
 
 from __future__ import annotations
@@ -58,10 +55,9 @@ from virag import metrics
 from virag.binding import Binding
 from virag.clients.qdrant_store import QdrantStore
 from virag.clients.tiler_client import TilerClient
-from virag.coordination import Coordinator, EnrollInProgress
-from virag.enroll import Enroller
+from virag.coordination import Coordinator
 from virag.errors import ApiError, conflict
-from virag.reconcile import Reconciler
+from virag.reconcile import Pass, Reconciler
 from virag.settings import RevisionSettings
 
 
@@ -71,15 +67,14 @@ log = logging.getLogger("virag.revision")
 class RevisionManager:
     """Runs this process's revision/rollback job; the job's lock and status live in the
     Coordinator, so every process answers for the cluster. The job only decides what
-    happens and when: points are written by the Enroller, the invariant is kept by the
-    Reconciler."""
+    happens and when: what a collection holds is the Reconciler's to bring to what the
+    tiler holds."""
 
     def __init__(
         self,
         store: QdrantStore,
         coordinator: Coordinator,
         tiler: TilerClient,
-        enroller: Enroller,
         reconciler: Reconciler,
         binding: Binding,
         revision_settings: RevisionSettings,
@@ -88,7 +83,6 @@ class RevisionManager:
         self.store       = store
         self.coordinator = coordinator
         self.tiler       = tiler
-        self.enroller    = enroller
         self.reconciler  = reconciler
         self.binding     = binding
 
@@ -192,9 +186,9 @@ class RevisionManager:
     async def resume_orphaned(self) -> None:
         """Finish a job that stopped after moving the alias — its process died or was shut
         down, or a backend failed it: what is left is the wait for the enrolls in flight
-        and the sync of the journaled docs. Any process may try, at any time; taking the
-        job over settles who does it. A job that stopped before its alias move is left
-        alone."""
+        and the reconcile pass over the collection now serving. Any process may try, at
+        any time; taking the job over settles who does it. A job that stopped before its
+        alias move is left alone."""
         if self.running or await self._resumable_orphan() is None:
             return
 
@@ -224,9 +218,9 @@ class RevisionManager:
         log.warning("%s: finishing the job %s/%s left after its alias move", orphan["kind"], left_by.get("host"), left_by.get("pid"))
 
         if orphan["kind"] == "rollback":
-            job = self._after_repoint(orphan["collection"], orphan["abandoned"], orphan["retired_at"])
+            job = self._after_repoint(orphan["abandoned"])
         else:
-            job = self._after_swap(orphan["collection"])
+            job = self._after_swap()
 
         self._task = asyncio.create_task(self._guarded(job))
 
@@ -333,30 +327,39 @@ class RevisionManager:
 
     async def _revise(self, render_version: str) -> None:
         store = self.store
-        coordinator = self.coordinator
 
         old, stale_previous = await store.resolve()
 
         target = await store.create_revision_collection(old)
+
+        # What the build is made from, whatever the collection it replaces was.
+        await store.set_collection_metadata({"render_version": render_version, **self.binding.stamp()}, collection=target)
         await self._update(collection=target, render_version=render_version, phase="building")
         log.info("revision: building %s from render_version %s", target, render_version)
 
-        await coordinator.start_journal()
         swapped = False
 
         try:
-            docs = await self.tiler.docs()
-            complete = [doc for doc in docs if doc.embeddable]
+            # Twice: what was enrolled while the first pass ran is in the tiler by now.
+            first = await self.reconciler.reconcile(collection=target)
+            second = await self.reconciler.reconcile(collection=target)
+
+            refused = first.refused or second.refused
+            if refused is not None:
+                # Not the collection the job set out to build any more — the tiler's
+                # render changed, or the retriever.
+                self._finish("failed", error=f"{refused}; alias not swapped")
+
+                return
+
+            failed = second.failed
+            reembedded = first.indexed + second.indexed
 
             # Incomplete or quarantined docs have no servable tiles; leave them for a re-enroll.
-            await self._update(total=len(docs), skipped=len(docs) - len(complete))
+            await self._update(total=second.listed, skipped=second.listed - second.wanted, reembedded=reembedded)
 
-            failed = await self.enroller.reembed(complete, target)
-
-            self.status["reembedded"] = len(complete) - len(failed)
-
-            metrics.REVISION_DOCS.labels("skipped").inc(len(docs) - len(complete))
-            metrics.REVISION_DOCS.labels("reembedded").inc(len(complete) - len(failed))
+            metrics.REVISION_DOCS.labels("skipped").inc(second.listed - second.wanted)
+            metrics.REVISION_DOCS.labels("reembedded").inc(reembedded)
             metrics.REVISION_DOCS.labels("reembed_failed").inc(len(failed))
 
             if failed:
@@ -369,8 +372,6 @@ class RevisionManager:
 
                 return
 
-            await self.reconciler.enforce_subset(collection=target)
-
             # The vectors must match what the tiler renders now, not when the job began.
             current = await self.tiler.render_version()
             if current != render_version:
@@ -382,11 +383,8 @@ class RevisionManager:
 
                 return
 
-            # The build is this retriever's, whoever built the collection it replaces.
-            await store.set_collection_metadata({"render_version": render_version, **self.binding.stamp()}, collection=target)
-
             # Fencing: a process whose lease expired may already have been replaced by another.
-            if not await coordinator.owns_revision():
+            if not await self.coordinator.owns_revision():
                 self._finish("failed", error="the job was lost (this process's lease expired); alias not swapped")
 
                 return
@@ -403,40 +401,29 @@ class RevisionManager:
                 except Exception as e:  # noqa: BLE001 - never mask the original outcome
                     log.error("revision: cannot drop aborted build %s: %r", target, e)
 
-        await self._after_swap(target)
+        await self._after_swap()
 
 
-    async def _after_swap(self, target: str) -> None:
+    async def _after_swap(self) -> None:
         """A revision from its alias swap on — also how a process finishes one that
-        stopped here: it needs the journal, which Valkey keeps, and `target`."""
+        stopped here: nothing is needed but the collection now serving."""
         self._alias_moved = True
 
-        journal = await self.coordinator.journal()
         await self._update(phase="syncing")
 
         if not await self.coordinator.drain(self.drain_timeout):
             log.warning("revision: enrolls that may be writing into the replaced collection still running after %ss", self.drain_timeout)
 
-        sync_failed = await self._sync(journal)
-
-        await self.reconciler.enforce_subset(collection=target)
-
-        self._conclude(journal, sync_failed)
+        self._conclude(await self.reconciler.reconcile())
 
 
     async def _rollback(self, abandoned: str, restored: str) -> None:
         store = self.store
-        coordinator = self.coordinator
-
-        # Same journal as a revision: enrolls straddling the repoint wrote into the
-        # collection being dropped.
-        await coordinator.start_journal()
 
         # Published before the repoint: what it takes to finish the job from there on.
-        retired_at = await store.retired_at(restored)
-        await self._update(collection=restored, abandoned=abandoned, retired_at=retired_at, phase="repointing")
+        await self._update(collection=restored, abandoned=abandoned, phase="repointing")
 
-        if not await coordinator.owns_revision():
+        if not await self.coordinator.owns_revision():
             self._finish("failed", error="the job was lost (this process's lease expired); alias not repointed")
 
             return
@@ -444,15 +431,14 @@ class RevisionManager:
         await store.rollback_alias(restored)
         log.warning("rollback: alias now → %s; dropping %s once the enrolls in flight are done", restored, abandoned)
 
-        await self._after_repoint(restored, abandoned, retired_at)
+        await self._after_repoint(abandoned)
 
 
-    async def _after_repoint(self, restored: str, abandoned: str, retired_at: int) -> None:
+    async def _after_repoint(self, abandoned: str) -> None:
         """A rollback from its alias repoint on — also how a process finishes one that
         stopped here."""
         self._alias_moved = True
 
-        journal = await self.coordinator.journal()
         await self._update(phase="syncing")
 
         if not await self.coordinator.drain(self.drain_timeout):
@@ -460,14 +446,9 @@ class RevisionManager:
 
         await self.store.drop_collection(abandoned)
 
-        # Docs enrolled after the original swap exist only in the dropped collection.
-        missed = journal | {doc.doc_id for doc in await self.tiler.docs() if doc.enrolled_at >= retired_at}
-
-        sync_failed = await self._sync(missed)
-
-        await self.reconciler.enforce_subset(collection=restored)
-
-        self._conclude(missed, sync_failed)
+        # What was enrolled since the restored collection stopped serving exists only in
+        # the dropped one — and in the tiler.
+        self._conclude(await self.reconciler.reconcile())
 
 
     async def _resumable_orphan(self) -> dict | None:
@@ -481,53 +462,24 @@ class RevisionManager:
         return orphan
 
 
-    def _conclude(self, wanted: set[str], sync_failed: set[str]) -> None:
-        """Close a job whose alias has moved by the outcome of its sync."""
-        self.status["synced"] = len(wanted) - len(sync_failed)
+    def _conclude(self, last: Pass) -> None:
+        """Close a job whose alias has moved by the pass that followed the move."""
+        self.status["synced"] = last.indexed
 
-        metrics.REVISION_DOCS.labels("synced").inc(len(wanted) - len(sync_failed))
-        metrics.REVISION_DOCS.labels("sync_failed").inc(len(sync_failed))
-        log.info("%s: done, %d doc(s) synced after the alias move", self.status["kind"], self.status["synced"])
+        metrics.REVISION_DOCS.labels("synced").inc(last.indexed)
+        metrics.REVISION_DOCS.labels("sync_failed").inc(len(last.failed))
+        log.info("%s: done, %d doc(s) indexed after the alias move", self.status["kind"], last.indexed)
 
-        if sync_failed:
-            # The alias has moved; these docs stay pending, for reconcile to enroll again.
-            self._finish("degraded", sync_failed_doc_ids=sorted(sync_failed))
+        if last.refused is not None:
+            # The alias has moved; the periodic pass goes on from here once it may.
+            self._finish("degraded", error=last.refused)
+
+            return
+
+        if last.failed:
+            # The alias has moved; these docs stay out of the search until a pass indexes them.
+            self._finish("degraded", sync_failed_doc_ids=sorted(last.failed))
 
             return
 
         self._finish("succeeded")
-
-
-    async def _sync(self, doc_ids: set[str]) -> set[str]:
-        """Make the serving collection mirror the tiler for these docs, each through the
-        Enroller: one the tiler holds complete and enrolled is enrolled again from its
-        stored tiles; any other — gone, incomplete or pending — loses its points, exactly
-        as the serving collection treats it. A doc being enrolled right now is left to its
-        enroll, which writes it whole. So is one an enroll finished after the listing
-        below was read: `drop` asks the tiler again and leaves an enrolled doc's points
-        alone (a quarantined one's go with the invariant pass that follows). Returns the
-        doc_ids that failed."""
-        if not doc_ids:
-            return set()
-
-        docs = {doc.doc_id: doc for doc in await self.tiler.docs()}
-        failed: set[str] = set()
-
-        for doc_id in sorted(doc_ids):
-            doc = docs.get(doc_id)
-
-            try:
-                if doc is not None and doc.embeddable and doc.enrolled:
-                    await self.enroller.enroll_stored(doc_id)
-
-                else:
-                    await self.enroller.drop(doc_id)
-
-            except EnrollInProgress:
-                log.info("%s: doc_id=%s is being enrolled; left to its enroll", self.status["kind"], doc_id)
-
-            except Exception as e:  # noqa: BLE001 - a failed doc fails itself, not the job
-                failed.add(doc_id)
-                log.error("%s: cannot sync doc_id=%s: %r", self.status["kind"], doc_id, e)
-
-        return failed

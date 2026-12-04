@@ -1,41 +1,36 @@
-"""Enroll: how a document's points are written into the serving collection.
+"""Enroll: how a document's points are written.
 
-The Enroller consumes a tile stream of the tiler — `Begin`, a `Tile` per tile, then
-`Committed` — and turns it into points:
+The Enroller consumes the tile stream of the tiler's ingest — `Begin`, a `Tile` per
+tile, then `Committed` — and turns it into points:
 
   1. `Begin` names the document. The enroll takes it (`Coordinator.enrolling`): a
-     second enroll of the same document is refused with 409 until this one ends, and
-     reconcile and a revision leave the document alone meanwhile.
-  2. The document is marked pending in the tiler (`TilerClient.mark_pending`) and its
-     earlier points are dropped. A crash from here leaves a clean, detectable
-     state that reconcile finishes or rolls back.
+     second enroll of the same document is refused with 409 until this one ends, and a
+     reconcile pass leaves the document alone meanwhile.
+  2. The metadata the upload came with goes to the tiler, which keeps it for everyone
+     (points carry none), and the document's earlier points are dropped.
   3. Tiles are embedded and upserted batch by batch, into the collection the serving
      alias resolved to when the document was taken. A search does not see these points
      yet.
   4. `Committed` ends the write: the document's points are marked completed, all at
-     once (`QdrantStore.mark_completed`) — from here a search finds the document, whole
-     — and the document is promoted (`TilerClient.mark_enrolled`).
+     once (`QdrantStore.mark_completed`) — from here a search finds the document, whole.
 
-A document whose ingest fails right after `Begin` may be gone from the tiler before it
-is marked pending; the enroll then ends with what the stream failed with, not with the
-mark that found no document.
+A document whose ingest fails right after `Begin` may be gone from the tiler before its
+metadata is patched; the enroll then ends with what the stream failed with, not with the
+patch that found no document.
 
 A stream that fails or ends without `Committed` rolls the document back out of Qdrant —
 only while the document is still this process's: a process that stalled past its lease
-may find another enroll writing it already. A doc the tiler held before stays there
-pending, and reconcile enrolls it again from its stored tiles; a new one the tiler
-drops itself when its ingest ends without a commit.
+may find another enroll writing it already. Nothing records the failure: a new document
+the tiler drops itself when its ingest ends without a commit, and one the tiler holds
+is found unindexed by the next reconcile pass, which indexes it from the stored tiles.
+An enroll cut short by the death of its process leaves points nobody marked — unseen by
+a search, and the same pass's to redo.
 
-The Enroller is the one writer of a document's points in the serving collection:
-`/enroll` feeds it the tiler's ingest stream, reconcile's self-heal and a revision's
-sync the stream of a stored doc (`enroll_stored`), and both drop the points of a
-document left unfinished through it (`drop`) — which never takes the points of a
-document an enroll has finished meanwhile.
-
-It also writes a revision's build (`reembed`) — a collection nobody else writes and
-nobody reads yet, so no document is taken or marked: every tile of every stored doc is
-fetched from the tiler and embedded in one flat stream across documents, into the same
-points an enroll writes.
+The other writer is the bulk one (`reembed`), for a reconcile pass: every tile of every
+document it is given is fetched from the tiler and embedded in one flat stream across
+documents, into the same points an enroll writes, and the documents written whole are
+marked completed at the end. It takes nothing: whoever calls it holds the documents, or
+writes a build nobody else touches.
 """
 
 from __future__ import annotations
@@ -63,8 +58,8 @@ log = logging.getLogger("virag.enroll")
 
 
 class Enroller:
-    """Writes points from the tiler's tiles: one document's from its tile stream, or a
-    revision's whole build."""
+    """Writes points from the tiler's tiles: one document's from the tile stream of its
+    ingest, or many documents' in bulk."""
 
     # Tiles assumed in flight when the tiler has no bulk concurrency cap; sizes the
     # window of a re-embed.
@@ -97,10 +92,9 @@ class Enroller:
         """Enroll the document `events` streams and return its summary.
 
         `metadata` gives the document's metadata; it is asked at `Begin` — an upload
-        relayed to the tiler has only then gone by in full. The metadata goes to the
-        tiler along with the pending mark: the tiler keeps it for everyone (points carry
-        none) and leaves the metadata of bytes it already holds as it is, so a re-enroll
-        updates it here.
+        relayed to the tiler has only then gone by in full. The tiler keeps it for
+        everyone (points carry none) and leaves the metadata of bytes it already holds as
+        it is, so it is patched here, and a re-enroll updates it.
 
         Raises what the tiler refused the document with (before `Begin`) or failed its
         stream with, EnrollInProgress when another enroll holds it, and whatever broke
@@ -130,33 +124,11 @@ class Enroller:
             metrics.ENROLLS.labels(result).inc()
             metrics.ENROLL_SECONDS.observe(time.monotonic() - started)
 
-    async def enroll_stored(self, doc_id: str) -> dict:
-        """Enroll a document the tiler holds again, from its stored tiles."""
-        return await self.enroll(self.tiler.doc_stream(doc_id))
-
-
-    async def drop(self, doc_id: str) -> bool:
-        """Drop the points of a document whose enroll is not finished — held like an
-        enroll, so never under one (EnrollInProgress).
-
-        Whoever asks read the document as unfinished some time ago, in a listing, and an
-        enroll may have finished it since: the tiler is asked again with the document
-        held, and an enrolled document keeps its points. True when they were dropped."""
-        async with self.coordinator.enrolling(doc_id) as collection:
-            if await self.tiler.enrolled(doc_id):
-                log.info("drop skipped: doc_id=%s has been enrolled meanwhile", doc_id)
-
-                return False
-
-            await self.store.delete_by_doc(doc_id, collection=collection)
-
-            return True
-
-
     async def reembed(self, docs: list[TilerDoc], collection: str) -> set[str]:
-        """Re-embed complete tiler docs into `collection`, a build nobody else writes;
-        docs that fail are retried once in per-document batches, so a doc that merely
-        shared a batch with a broken one recovers. Returns the doc_ids that still failed."""
+        """Embed tiler docs into `collection` in bulk — documents the caller holds, or a
+        build nobody else writes; docs that fail are retried once in per-document
+        batches, so a doc that merely shared a batch with a broken one recovers. Returns
+        the doc_ids that still failed: their points stay unmarked."""
         failed = await self._reembed_pass(docs, collection)
 
         if not failed:
@@ -171,16 +143,18 @@ class Enroller:
     # one document's stream
     # ------------------------------------------------------------------ #
     async def _enroll(self, events: AsyncIterator[Event], metadata: Callable[[], dict | None] | None) -> dict:
-        """The enroll itself: take the document, mark it pending, write its points,
-        promote it."""
+        """The enroll itself: take the document, write its points, mark them completed."""
         # Closed with the enroll: a stream it gives up on ends in the tiler at once.
         async with aclosing(events):
             begin = await self._begin(events)
             doc_id = begin.doc_id
 
             async with self.coordinator.enrolling(doc_id) as collection:
+                given = metadata() if metadata is not None else None
+
                 try:
-                    await self.tiler.mark_pending(doc_id, metadata() if metadata is not None else None)
+                    if given:
+                        await self.tiler.patch_metadata(doc_id, given)
 
                 except ApiError as e:
                     # The tiler has dropped the doc already: its ingest failed right after
@@ -197,9 +171,6 @@ class Enroller:
 
                     # Only now does a search see the document, and it sees it whole.
                     await self.store.mark_completed([doc_id], collection=collection)
-
-                    # Promote: the enroll is durable end-to-end — clear pending.
-                    await self.tiler.mark_enrolled(doc_id)
 
                 except Exception:
                     await self._rollback(doc_id, collection)

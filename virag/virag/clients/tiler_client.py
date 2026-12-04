@@ -1,19 +1,17 @@
 """The tiler as virag sees it: the client of its API, and what that API hands out.
 
 `TilerDoc` is a document as the tiler lists it; `Begin`, `Tile` and `Committed` are the
-events of a document's tile stream — an ingest and the stream of a stored doc emit the
-same ones, in this order. A stream the tiler fails after `Begin` ends with an `error`
-event instead of `Committed`: the client raises it, so a consumer sees typed events or
-an ApiError, never a dict.
+events of the tile stream of an ingest, in this order. A stream the tiler fails after
+`Begin` ends with an `error` event instead of `Committed`: the client raises it, so a
+consumer sees typed events or an ApiError, never a dict.
 
-The tiler keeps one thing for virag in a document's metadata — the enroll marker
-(`TilerClient.ENROLLED_AT`): 0 while the document's enroll is pending, the time it
-finished afterwards. Only the client reads and writes it.
+The tiler keeps nothing of virag's own: a document's metadata there is what its
+uploader gave it. What the tiler holds is the corpus, and a collection is an index over
+it — which document is indexed is read from the collection, never marked in the tiler.
 """
 
 from __future__ import annotations
 
-import time
 from collections.abc import AsyncIterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -60,18 +58,6 @@ class TilerDoc:
         return self.complete and not self.quarantined
 
 
-    @property
-    def enrolled_at(self) -> int:
-        """When its enroll finished; 0 while one is pending."""
-        return self.metadata.get(TilerClient.ENROLLED_AT, 0)
-
-
-    @property
-    def enrolled(self) -> bool:
-        """An enroll has finished it (not pending)."""
-        return self.enrolled_at > 0
-
-
 @dataclass(frozen=True, slots=True)
 class Begin:
     """The first event of a tile stream: the document's identity. The tiler knows the
@@ -113,18 +99,6 @@ Event = Begin | Tile | Committed
 class TilerClient(HttpService):
 
     name = "tiler"
-
-    # The enroll marker in a document's metadata: 0 while its enroll is pending, the
-    # time it finished afterwards.
-    ENROLLED_AT = "virag_enrolled_at"
-
-    # The indexed metadata fields virag relies on: `name` for search, and the enroll
-    # marker the pending docs are searched by. Both must be declared in the tiler's
-    # metadata schema (deploy/service/tiler_metadata_schema.yaml).
-    REQUIRED_FIELDS = {
-        "name": "text",
-        ENROLLED_AT: "number",
-    }
 
     # The events of a tile stream by their name on the wire.
     EVENTS = {"begin": Begin, "tile": Tile, "committed": Committed}
@@ -168,17 +142,8 @@ class TilerClient(HttpService):
 
 
     @property
-    def schema_route(self):
-        return f"{self.base_url}/schema/metadata"
-
-
-    @property
     def docs_search_route(self):
         return f"{self.base_url}/docs/search"
-
-
-    def doc_tiles_route(self, doc_id: str) -> str:
-        return f"{self.base_url}/doc/{doc_id}/tiles"
 
 
     def tile_route(self, doc_id: str, tile_num: int) -> str:
@@ -230,31 +195,6 @@ class TilerClient(HttpService):
         if response.status_code == 401:
             raise not_ready("the tiler rejects TILER_API_KEY: set the tiler's own value", upstream_status=401)
 
-        await self.check_schema()
-
-
-    async def check_schema(self) -> None:
-        """The tiler must declare every metadata field virag depends on (`REQUIRED_FIELDS`):
-        the pending docs are searched by the enroll marker, and the tiler refuses a
-        search by an undeclared key — so a missing field is a misconfiguration."""
-        schema = await self.get_schema()
-        declared = {f.get("key"): f.get("type") for f in schema.get("fields", [])}
-
-        for key, expected_type in self.REQUIRED_FIELDS.items():
-            actual_type = declared.get(key)
-
-            if actual_type is None:
-                raise not_ready(
-                    f"tiler metadata schema is missing required field {key!r}; "
-                    f"declare it in tiler_metadata_schema.yaml",
-                )
-
-            if actual_type != expected_type:
-                raise not_ready(
-                    f"tiler metadata field {key!r} is declared {actual_type!r} "
-                    f"but virag needs {expected_type!r}",
-                )
-
 
     async def ingest_stream(
         self,
@@ -296,20 +236,6 @@ class TilerClient(HttpService):
                 raise await self._refusal(response)
 
             async for event in self._events(response, action="the ingest"):
-                yield event
-
-
-    async def doc_stream(self, doc_id: str) -> AsyncIterator[Event]:
-        """Stream a document the tiler holds, as the ingest of its bytes would: the same
-        events, its tiles rendered again. A doc that is unknown, still being ingested or
-        quarantined fails before the stream begins."""
-        async with self._stream(
-            "GET",
-            self.doc_tiles_route(doc_id),
-            action="the tile stream",
-            retry=False,
-        ) as response:
-            async for event in self._events(response, action="the tile stream"):
                 yield event
 
 
@@ -376,13 +302,6 @@ class TilerClient(HttpService):
         return info.get("render_version")
 
 
-    async def get_schema(self) -> dict:
-        """Fetch the tiler's declared metadata schema (which keys are indexed/searchable)."""
-        response = await self._request("GET", self.schema_route, action="the schema fetch")
-
-        return self._json(response, action="the schema fetch")
-
-
     async def get_metadata(self, doc_id: str) -> dict:
         """A stored document's metadata object."""
         response = await self._request("GET", self.metadata_route(doc_id), action="the metadata fetch")
@@ -403,39 +322,13 @@ class TilerClient(HttpService):
         )
 
 
-    async def mark_pending(self, doc_id: str, metadata: dict | None = None) -> None:
-        """Mark a document's enroll as pending, storing `metadata` along with the mark."""
-        await self.patch_metadata(doc_id, {**(metadata or {}), self.ENROLLED_AT: 0})
-
-
-    async def mark_enrolled(self, doc_id: str) -> None:
-        """Mark a document's enroll as finished, now."""
-        await self.patch_metadata(doc_id, {self.ENROLLED_AT: int(time.time())})
-
-
-    async def enrolled(self, doc_id: str) -> bool:
-        """Whether an enroll has finished the document, as the tiler holds it right now —
-        not as a listing read earlier had it. False for a pending one, and for one the
-        tiler does not hold."""
-        try:
-            metadata = await self.get_metadata(doc_id)
-
-        except ApiError as e:
-            if self.unknown_doc(e):
-                return False
-
-            raise
-
-        return metadata.get(self.ENROLLED_AT, 0) > 0
-
-
-    async def docs(self, *, filters: list[dict] | None = None) -> list[TilerDoc]:
-        """Every document the tiler lists, or those matching the metadata `filters`."""
+    async def docs(self) -> list[TilerDoc]:
+        """Every document the tiler lists."""
         docs: list[TilerDoc] = []
         cursor: str | None = None
 
         while True:
-            page = await self._docs_page(filters=filters, cursor=cursor)
+            page = await self._docs_page(cursor=cursor)
             docs.extend(TilerDoc.from_wire(item) for item in page.get("items", []))
 
             cursor = page.get("next_cursor")
@@ -445,22 +338,14 @@ class TilerClient(HttpService):
         return docs
 
 
-    async def pending_docs(self) -> list[TilerDoc]:
-        """The documents whose enroll is pending: begun and never finished, or running now."""
-        return await self.docs(filters=[{"key": self.ENROLLED_AT, "op": "eq", "value": 0}])
-
-
     async def _docs_page(
         self,
         *,
-        filters: list[dict] | None = None,
         limit: int = 256,
         cursor: str | None = None,
     ) -> dict:
         """One page of the document search/listing: {items: [...], next_cursor}."""
         body: dict = {"limit": limit}
-        if filters is not None:
-            body["filters"] = filters
         if cursor is not None:
             body["cursor"] = cursor
 

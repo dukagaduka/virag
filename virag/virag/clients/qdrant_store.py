@@ -117,7 +117,7 @@ class QdrantStore:
     # doc_ids per filtered delete / mark request — one MatchAny filter instead of N requests.
     DOCS_PER_REQUEST = 256
 
-    # Points per scroll page when listing doc_ids (payload only, no vectors).
+    # Points per scroll page when reading what a collection holds (payload only, no vectors).
     SCROLL_PAGE = 1024
 
 
@@ -346,7 +346,8 @@ class QdrantStore:
         *,
         collection: str | None = None,
     ) -> None:
-        """Delete every point belonging to one document — the enroll rollback + reconcile primitive."""
+        """Delete every point belonging to one document — what an enroll begins with, and
+        its rollback."""
         await self.qdrant.delete(
             collection_name=collection or self.serving_name,
             wait=True,
@@ -378,24 +379,39 @@ class QdrantStore:
 
 
     @_unavailable_as_503
-    async def doc_ids(self, *, collection: str | None = None) -> set[str]:
-        """The distinct doc_ids the collection holds points of (a scroll of all of it)."""
-        found: set[str] = set()
+    async def completed_points(
+        self,
+        *,
+        doc_ids: Sequence[str] | None = None,
+        collection: str | None = None,
+    ) -> dict[str, int]:
+        """What the collection holds, document by document: doc_id → how many of its
+        points are marked completed (0 for a document whose points are there and none of
+        them marked). Every document of the collection (a scroll of all of it), or only
+        `doc_ids`. A document is indexed when the number equals its tile count."""
+        found: dict[str, int] = {}
+        only = None if doc_ids is None else Filter(must=[FieldCondition(key="doc_id", match=MatchAny(any=list(doc_ids)))])
         offset = None
+
+        if doc_ids is not None and not doc_ids:
+            return found
 
         while True:
             points, offset = await self.qdrant.scroll(
                 collection_name=collection or self.serving_name,
+                scroll_filter=only,
                 limit=self.SCROLL_PAGE,
                 offset=offset,
-                with_payload=["doc_id"],
+                with_payload=["doc_id", self.COMPLETED],
                 with_vectors=False,
             )
 
             for point in points:
-                doc_id = (point.payload or {}).get("doc_id")
+                payload = point.payload or {}
+                doc_id = payload.get("doc_id")
+
                 if doc_id:
-                    found.add(doc_id)
+                    found[doc_id] = found.get(doc_id, 0) + (payload.get(self.COMPLETED) is True)
 
             if offset is None:
                 break
@@ -483,12 +499,6 @@ class QdrantStore:
 
         if stale_previous and stale_previous not in (new_physical, old_physical):
             await self.qdrant.delete_collection(collection_name=stale_previous)
-
-
-    async def retired_at(self, physical: str) -> int:
-        """When `physical` stopped serving (the stamp of the swap that replaced it); 0 for
-        one that never did. Documents enrolled since then are not in it."""
-        return int((await self._collection_metadata(physical)).get("retired_at") or 0)
 
 
     async def rollback_alias(self, restored: str) -> None:

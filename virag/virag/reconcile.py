@@ -1,40 +1,82 @@
-"""Enroll self-repair: keep Qdrant a consistent subset of the tiler.
+"""Reconcile: make a collection hold exactly what the tiler holds.
 
-The Reconciler runs at startup and (optionally) on an interval — every process tries,
-the pass runs in the one leading it (`Coordinator.lead_reconcile`). Two passes:
+The tiler is the corpus: a document exists once the tiler has taken it, and no longer
+once it is gone from there. A collection is an index over it. A pass reads both and
+closes the difference, in both directions:
 
-  1. Enforce the `Qdrant ⊆ Tiler` invariant — delete any Qdrant points whose doc_id
-     the tiler no longer has (a dangling hit would 404 on tile fetch).
-  2. Finish abandoned enrolls — a doc marked pending (`TilerClient.pending_docs`) that
-     nobody is enrolling was left by an enroll that failed or died; it is enrolled
-     again from the tiler's stored tiles, or loses its partial points.
+  - points of a document the tiler no longer holds, or holds quarantined (its tiles
+    answer 410), are deleted;
+  - a document the tiler holds and the collection does not hold whole — no points, some
+    points, points nobody marked completed — is indexed from scratch, from the tiler's
+    stored tiles: its points are dropped and written again, in bulk (`Enroller.reembed`),
+    and marked completed at the end.
 
-Neither pass touches a document that is being enrolled right now
-(`Coordinator.enrolling`): it is its enroll's to finish. Because the collection is
-bound to the tiler's volume and only virag holds TILER_API_KEY, every tiler doc carries
-virag metadata, so there are no foreign docs to misjudge.
+Nothing is ever continued from where it stopped, and nothing but the two stores says
+what there is to do: no mark in the tiler, no journal, no record of an enroll that
+failed. Whatever left a document half-indexed — an enroll cut short by its process's
+death, a failed revision sync, a bug — the next pass finds by looking, and redoes.
+
+The same pass serves every case, on whichever collection it is given:
+
+  the serving collection   periodically, in the process leading reconcile
+                           (`Coordinator.lead_reconcile`), and at startup;
+  a revision's build       an empty collection is filled by it, then looked at again;
+  after an alias move      of a revision or a rollback, for what was enrolled into the
+                           collection that stopped serving.
+
+On the serving collection a pass holds every document it writes or deletes
+(`Coordinator.holding`), a batch at a time, and looks at them again once they are held:
+an enroll is never written under, and what an enroll finished between the pass's look
+and its hold is left alone. A build nobody else reads or writes needs neither.
+
+Before it touches anything a pass asks whether the collection's binding still holds
+(`Binding.check`): on another tiler volume every point would look orphaned, and by
+another retriever's vectors nothing may be added.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 
 from virag import metrics
 from virag.binding import Binding
 from virag.clients.qdrant_store import QdrantStore
-from virag.clients.tiler_client import TilerClient
-from virag.coordination import Coordinator, EnrollInProgress
+from virag.clients.tiler_client import TilerClient, TilerDoc
+from virag.coordination import Coordinator
 from virag.enroll import Enroller
-from virag.settings import ReconcileSettings
+from virag.utils import chunked
 
 
 log = logging.getLogger("virag.reconcile")
 
 
+@dataclass(frozen=True, slots=True)
+class Pass:
+    """What one reconcile pass found and did."""
+
+    listed: int = 0                     # documents the tiler lists
+    wanted: int = 0                     # those of them that can be indexed (complete, not quarantined)
+    deleted: int = 0                    # documents whose points were deleted
+    indexed: int = 0                    # documents indexed from scratch
+    busy: int = 0                       # documents left to the enroll holding them
+    failed: frozenset[str] = field(default_factory=frozenset)   # documents that could not be indexed
+    refused: str | None = None          # why the pass touched nothing
+
+
+    @property
+    def settled(self) -> bool:
+        """The collection is what the tiler holds: the pass had nothing to do."""
+        return self.refused is None and not (self.deleted or self.indexed or self.busy or self.failed)
+
+
 class Reconciler:
-    """Keeps Qdrant a consistent subset of the tiler: one pass of both repairs (`run`),
-    or the invariant alone on a collection a revision is about to serve
-    (`enforce_subset`)."""
+    """Makes a collection hold exactly what the tiler holds: the periodic pass over the
+    serving collection (`run`), or one pass over any collection (`reconcile`)."""
+
+    # Documents written, or deleted, under one hold.
+    BATCH = 256
+
 
     def __init__(
         self,
@@ -43,7 +85,6 @@ class Reconciler:
         tiler: TilerClient,
         enroller: Enroller,
         binding: Binding,
-        reconcile_settings: ReconcileSettings,
     ):
 
         self.store       = store
@@ -52,12 +93,13 @@ class Reconciler:
         self.enroller    = enroller
         self.binding     = binding
 
-        self.self_heal = reconcile_settings.self_heal
-
 
     async def run(self) -> None:
-        """Run one reconcile pass if this process leads reconcile: enforce the invariant,
-        then finish abandoned enrolls."""
+        """The periodic pass over the serving collection, in the process that leads
+        reconcile. Every process looks at the binding on the way: a retriever changed
+        under a running process is found here."""
+        refused = await self.binding.check()
+
         leads = await self.coordinator.lead_reconcile()
         metrics.RECONCILE_LEADER.set(int(leads))
 
@@ -67,91 +109,125 @@ class Reconciler:
             return
 
         with metrics.RECONCILE_SECONDS.time():
-            await self.enforce_subset()
-
-            # Finishing an enroll embeds: never into a collection another retriever built.
-            if not self.binding.retriever_fits:
-                log.error("reconcile: abandoned enrolls are left alone: the collection is another retriever's (POST /revision)")
-
-                return
-
-            await self.finish_abandoned()
+            await self._pass(None, refused)
 
 
-    async def enforce_subset(self, *, collection: str | None = None) -> int:
-        """Delete points whose doc_id is absent from the tiler (invariant repair) or
-        quarantined by it, in the serving collection or in `collection` (a revision build).
-        Returns how many docs."""
-        qdrant_ids = await self.store.doc_ids(collection=collection)
+    async def reconcile(self, *, collection: str | None = None) -> Pass:
+        """One pass over the serving collection, or over `collection` — a build nobody
+        else reads or writes."""
+        return await self._pass(collection, await self.binding.check(collection=collection))
+
+
+    # ------------------------------------------------------------------ #
+    # internals
+    # ------------------------------------------------------------------ #
+    async def _pass(self, collection: str | None, refused: str | None) -> Pass:
+        """The pass itself; `refused` is what the binding said of the collection."""
+        if refused is not None:
+            log.error("reconcile: nothing is touched: %s", refused)
+
+            return Pass(refused=refused)
+
+        target = collection or await self.store.serving_physical()
+        shared = collection is None
+
+        # The collection first, the tiler after: a document with points was in the tiler
+        # before they were written, so the listing has it.
+        held = await self.store.completed_points(collection=target)
         docs = await self.tiler.docs()
 
-        # Read last, right before the delete: a document being enrolled now is left to its
-        # enroll — the tiler lists it from `begin`, and a re-enroll lifts a quarantine.
-        enrolling = set(await self.coordinator.enrolling_now())
+        wanted = {doc.doc_id: doc for doc in docs if doc.embeddable}
+        extra = sorted(set(held) - set(wanted))
+        missing = [doc for doc in wanted.values() if held.get(doc.doc_id, 0) != doc.tile_count]
 
-        dangling = qdrant_ids - {doc.doc_id for doc in docs} - enrolling
+        deleted = await self._delete(extra, target, shared)
+        indexed, busy, failed = await self._index(missing, target, shared)
 
-        # A quarantined doc's tiles answer 410, so its points only crowd live hits out of top_k.
-        quarantined = ({doc.doc_id for doc in docs if doc.quarantined} & qdrant_ids) - enrolling
+        metrics.RECONCILE_DOCS.labels("deleted").inc(deleted)
+        metrics.RECONCILE_DOCS.labels("indexed").inc(indexed)
+        metrics.RECONCILE_DOCS.labels("busy").inc(busy)
+        metrics.RECONCILE_DOCS.labels("failed").inc(len(failed))
 
-        if dangling:
-            log.warning("reconcile: %d dangling doc_id(s) in qdrant not in tiler; deleting", len(dangling))
+        if deleted or indexed or busy or failed:
+            log.info(
+                "reconcile: %s: %d doc(s) deleted, %d indexed, %d left to their enrolls, %d failed",
+                target, deleted, indexed, busy, len(failed),
+            )
 
-        if quarantined:
-            log.warning("reconcile: %d doc_id(s) quarantined by the tiler; deleting their points", len(quarantined))
+        return Pass(
+            listed=len(docs),
+            wanted=len(wanted),
+            deleted=deleted,
+            indexed=indexed,
+            busy=busy,
+            failed=frozenset(failed),
+        )
 
-        stale = dangling | quarantined
-        if not stale:
+
+    async def _delete(self, extra: list[str], target: str, shared: bool) -> int:
+        """Delete the points of documents the tiler does not hold to be indexed. On the
+        serving collection they are held first and the tiler is listed again: one that
+        came back meanwhile — enrolled again between the listing and the hold — keeps
+        its points, and one being enrolled right now is its enroll's."""
+        if not extra:
             return 0
 
-        await self.store.delete_by_docs(sorted(stale), collection=collection)
+        if not shared:
+            await self.store.delete_by_docs(extra, collection=target)
 
-        metrics.RECONCILE_DOCS.labels("dangling").inc(len(dangling))
-        metrics.RECONCILE_DOCS.labels("quarantined").inc(len(quarantined))
+            return len(extra)
 
-        return len(stale)
+        deleted = 0
+
+        for batch in chunked(iter(extra), self.BATCH):
+            async with self.coordinator.holding(batch) as taken:
+                back = {doc.doc_id for doc in await self.tiler.docs() if doc.embeddable}
+                gone = sorted(taken - back)
+
+                await self.store.delete_by_docs(gone, collection=target)
+                deleted += len(gone)
+
+        if deleted:
+            log.warning("reconcile: deleted the points of %d doc(s) the tiler no longer serves", deleted)
+
+        return deleted
 
 
-    async def finish_abandoned(self) -> None:
-        """Finish the enrolls nobody is running any more: a pending doc the tiler serves is
-        enrolled again from its stored tiles (self-heal); any other loses its partial points
-        and waits for a re-enroll."""
-        # Read before the listing: a doc pending there and absent here is abandoned, or was
-        # taken since — and then taking it below is refused.
-        enrolling = await self.coordinator.enrolling_now()
+    async def _index(self, missing: list[TilerDoc], target: str, shared: bool) -> tuple[int, int, set[str]]:
+        """Index the documents the collection does not hold whole, a batch at a time.
+        Returns how many were indexed, how many were left to the enrolls holding them,
+        and which failed."""
+        indexed, busy, failed = 0, 0, set()
 
-        pending = await self.tiler.pending_docs()
-        abandoned = [doc for doc in pending if doc.doc_id not in enrolling]
+        for batch in chunked(iter(missing), self.BATCH):
+            if not shared:
+                lost = await self._write(batch, target)
 
-        if not abandoned:
-            return
+            else:
+                async with self.coordinator.holding(doc.doc_id for doc in batch) as taken:
+                    busy += len(batch) - len(taken)
 
-        log.warning("reconcile: %d abandoned enroll(s)", len(abandoned))
+                    # Held, they cannot change: what an enroll finished since the look is whole now.
+                    now = await self.store.completed_points(doc_ids=sorted(taken), collection=target)
+                    batch = [doc for doc in batch if doc.doc_id in taken and now.get(doc.doc_id, 0) != doc.tile_count]
 
-        healed = 0
+                    lost = await self._write(batch, target)
 
-        for doc in abandoned:
-            doc_id = doc.doc_id
+            indexed += len(batch) - len(lost)
+            failed |= lost
 
-            try:
-                if self.self_heal and doc.embeddable:
-                    await self.enroller.enroll_stored(doc_id)
-                    healed += 1
-                    metrics.RECONCILE_DOCS.labels("healed").inc()
+        if failed:
+            log.error("reconcile: %d doc(s) could not be indexed and stay out of the search: %s", len(failed), sorted(failed)[:20])
 
-                else:
-                    # No servable tiles (the tiler doc is incomplete or quarantined), or
-                    # self-heal is off: only a re-enroll restores it.
-                    # Unless an enroll has finished it since the listing was read.
-                    if await self.enroller.drop(doc_id):
-                        metrics.RECONCILE_DOCS.labels("dropped").inc()
-                        log.info("reconcile: doc_id=%s left for re-enroll", doc_id)
+        return indexed, busy, failed
 
-            except EnrollInProgress:
-                log.info("reconcile: doc_id=%s is being enrolled; left to its enroll", doc_id)
 
-            except Exception as e:  # noqa: BLE001 - one doc must not stop the pass; it stays pending
-                metrics.RECONCILE_DOCS.labels("failed").inc()
-                log.error("reconcile: self-heal failed for doc_id=%s: %r", doc_id, e)
+    async def _write(self, docs: list[TilerDoc], target: str) -> set[str]:
+        """Index documents from scratch: what is left of them goes first, so nothing
+        partial lies under the new points. Returns the doc_ids that failed."""
+        if not docs:
+            return set()
 
-        log.info("reconcile: self-healed %d doc(s)", healed)
+        await self.store.delete_by_docs([doc.doc_id for doc in docs], collection=target)
+
+        return await self.enroller.reembed(docs, target)

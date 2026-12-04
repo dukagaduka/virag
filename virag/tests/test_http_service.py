@@ -580,37 +580,12 @@ def test_tiler_stream_refuses_an_event_without_its_fields():
     _mock(tiler, lambda req, n: httpx2.Response(200, content=b'{"event":"begin","doc_id":"abc"}\n'))
 
     async def consume():
-        return [event async for event in tiler.doc_stream("abc")]
+        return [event async for event in tiler.ingest_stream(_body(), content_type="multipart/form-data; boundary=b")]
 
     with pytest.raises(ApiError, match="malformed `begin` event") as exc:
         _run(consume())
 
     assert exc.value.status_code == 502
-
-
-def test_tiler_doc_stream_yields_the_events_of_a_stored_doc():
-    tiler = TilerClient("http://tiler", max_retries=3, **_HTTP)
-    seen = _mock(tiler, lambda req, n: httpx2.Response(200, content=_BEGIN + b"\n" + _TILE + b"\n" + _COMMITTED + b"\n"))
-
-    async def consume():
-        return [event async for event in tiler.doc_stream("abc")]
-
-    assert _run(consume()) == _STREAM
-    assert [(req.method, str(req.url)) for req in seen] == [("GET", "http://tiler/doc/abc/tiles")]
-
-
-def test_tiler_doc_stream_fails_before_it_begins_for_a_doc_the_tiler_does_not_serve():
-    tiler = TilerClient("http://tiler", max_retries=3, **_HTTP)
-    seen = _mock(tiler, lambda req, n: httpx2.Response(410, json={"error": {"code": "QUARANTINED", "message": "no"}}))
-
-    async def consume():
-        return [event async for event in tiler.doc_stream("abc")]
-
-    with pytest.raises(ApiError) as exc:
-        _run(consume())
-
-    assert exc.value.details["upstream_status"] == 410
-    assert len(seen) == 1                                               # never replayed
 
 
 def test_tiler_bulk_get_tile_is_capped_interactive_is_not():
@@ -650,7 +625,7 @@ def test_tiler_docs_follows_the_cursor_and_types_the_docs():
     pages = [
         {"items": [{"doc_id": "a", "doc_type": "PDF", "tile_count": 2, "complete": True, "quarantined": False,
                     "render_version": "rv", "created_at": 1, "source_url": None,
-                    "metadata": {"name": "A", "virag_enrolled_at": 7}}],
+                    "metadata": {"name": "A"}}],
          "next_cursor": "c1"},
         {"items": [{"doc_id": "b", "doc_type": "URL", "tile_count": 0, "complete": False, "quarantined": True,
                     "render_version": None, "created_at": 2, "metadata": {}}],
@@ -660,30 +635,10 @@ def test_tiler_docs_follows_the_cursor_and_types_the_docs():
 
     a, b = _run(tiler.docs())
 
-    assert a == TilerDoc("a", "PDF", 2, "rv", True, False, {"name": "A", "virag_enrolled_at": 7})
-    assert (a.embeddable, a.enrolled, a.enrolled_at) == (True, True, 7)
-    assert (b.embeddable, b.enrolled, b.render_version) == (False, False, "")
+    assert a == TilerDoc("a", "PDF", 2, "rv", True, False, {"name": "A"})
+    assert a.embeddable
+    assert (b.embeddable, b.render_version) == (False, "")
     assert [_json(req) for req in seen] == [{"limit": 256}, {"limit": 256, "cursor": "c1"}]
-
-
-def test_tiler_pending_docs_are_searched_by_the_enroll_marker():
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    seen = _mock(tiler, lambda req, n: httpx2.Response(200, json={"items": [{"doc_id": "p"}], "next_cursor": None}))
-
-    assert [doc.doc_id for doc in _run(tiler.pending_docs())] == ["p"]
-    assert _json(seen[0])["filters"] == [{"key": "virag_enrolled_at", "op": "eq", "value": 0}]
-
-
-def test_tiler_marks_a_doc_pending_with_its_metadata_then_enrolled():
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    seen = _mock(tiler, lambda req, n: httpx2.Response(200, json={}))
-
-    _run(tiler.mark_pending("abc", {"name": "A"}))
-    _run(tiler.mark_enrolled("abc"))
-
-    assert [(req.method, req.url.path) for req in seen] == [("PATCH", "/doc/abc/metadata")] * 2
-    assert _json(seen[0]) == {"name": "A", "virag_enrolled_at": 0}
-    assert _json(seen[1]).keys() == {"virag_enrolled_at"} and _json(seen[1])["virag_enrolled_at"] > 0
 
 
 def test_tiler_render_version_is_refused_while_the_tiler_is_not_serving():
@@ -698,56 +653,3 @@ def test_tiler_render_version_is_refused_while_the_tiler_is_not_serving():
 
     info["revision"] = {"state": "idle", "serving": True}
     assert _run(tiler.render_version()) == "rv"
-
-
-@pytest.mark.parametrize("answer, enrolled", [
-    (httpx2.Response(200, json={"name": "a", "virag_enrolled_at": 1764700000}), True),
-    (httpx2.Response(200, json={"name": "a", "virag_enrolled_at": 0}), False),         # pending
-    (httpx2.Response(200, json={"name": "a"}), False),                                 # never marked
-    (httpx2.Response(404, json={"error": {"code": "DOC_NOT_FOUND"}}), False),          # not held at all
-])
-def test_tiler_enrolled_reads_the_mark_as_it_is_now(answer, enrolled):
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    seen = _mock(tiler, lambda req, n: answer)
-
-    assert _run(tiler.enrolled("doc-a")) is enrolled
-    assert [(req.method, req.url.path) for req in seen] == [("GET", "/doc/doc-a/metadata")]
-
-
-def test_tiler_enrolled_does_not_guess_when_the_tiler_cannot_answer():
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    _mock(tiler, lambda req, n: httpx2.Response(503, json={"error": {"code": "REVISION_IN_PROGRESS"}}))
-
-    with pytest.raises(ApiError) as exc:
-        _run(tiler.enrolled("doc-a"))
-
-    assert exc.value.status_code == 503
-
-
-def _schema(*fields: tuple[str, str]):
-    return lambda req, n: httpx2.Response(200, json={"version": 1, "fields": [{"key": k, "type": t} for k, t in fields]})
-
-
-def test_tiler_schema_with_the_required_fields_passes():
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    _mock(tiler, _schema(("name", "text"), ("virag_enrolled_at", "number"), ("extra", "keyword")))
-
-    _run(tiler.check_schema())                                          # does not raise
-
-
-def test_tiler_schema_missing_a_required_field_is_refused():
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    _mock(tiler, _schema(("name", "text")))
-
-    with pytest.raises(ApiError, match="missing required field 'virag_enrolled_at'") as exc:
-        _run(tiler.check_schema())
-
-    assert exc.value.status_code == 503
-
-
-def test_tiler_schema_declaring_a_required_field_by_another_type_is_refused():
-    tiler = TilerClient("http://tiler", max_retries=0, **_HTTP)
-    _mock(tiler, _schema(("name", "text"), ("virag_enrolled_at", "text")))          # should be number
-
-    with pytest.raises(ApiError, match="declared 'text' but virag needs 'number'"):
-        _run(tiler.check_schema())

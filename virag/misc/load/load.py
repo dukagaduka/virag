@@ -30,9 +30,10 @@ What the report judges (`verdict`; `--gate` turns a failed one into exit code 1)
              for it) is answered 4xx — the caller's to change — never "come back later";
   latency    the p95 of the last third of the run is not far above the first third's;
   memory     a replica's RSS at the end is not far above what it was after the seed;
-  invariant  every point in Qdrant belongs to a tiler doc; every enrolled doc has exactly
-             its tiles as points a search sees (marked completed); no doc is left pending (its enroll begun and never
-             finished) or unmarked (taken by the tiler, never by virag).
+  invariant  the collection is what the tiler holds: every point in Qdrant belongs to a
+             tiler doc, and every doc the tiler serves has exactly its tiles as points a
+             search sees (marked completed) — whatever left one out, a reconcile pass
+             during the settle has indexed it.
 
 Every request carries `X-Request-ID: load-<kind>-<n>`: a failure in the report can be
 found by it in the logs of virag and of the tiler.
@@ -478,8 +479,8 @@ class Run:
 
             while (waited := time.monotonic() - began) < self.args.settle:
                 running = (await self.stand.job()).get("state") == "running"
-                # Only what reconcile will still finish: a doc without the mark at all is nobody's.
-                pending = sum(1 for doc in (await self.stand.tiler_docs()).values() if self.marker(doc) == 0)
+                # What a reconcile pass still has to index: stored in the tiler, not whole in the search.
+                pending = len(self.unindexed(await self.stand.tiler_docs(), (await self.stand.points_per_doc())[1]))
 
                 if running or pending:
                     quiet_since = None
@@ -489,7 +490,7 @@ class Run:
                     break                                       # a reconcile pass or two went by with nothing to do
 
                 bar.n = min(self.args.settle, waited)
-                bar.set_postfix_str(f"job {'running' if running else 'idle'}, {pending} pending", refresh=False)
+                bar.set_postfix_str(f"job {'running' if running else 'idle'}, {pending} to index", refresh=False)
                 bar.refresh()
                 await asyncio.sleep(3)
 
@@ -499,10 +500,8 @@ class Run:
         docs = await self.stand.tiler_docs()
         points, seen = await self.stand.points_per_doc()
 
-        marker = self.marker
-        enrolled = {doc_id: doc for doc_id, doc in docs.items() if (marker(doc) or 0) > 0 and doc["complete"] and not doc.get("quarantined")}
-        # What a search sees of an enrolled document must be all of it.
-        wrong = {doc_id: [seen.get(doc_id, 0), doc["tile_count"]] for doc_id, doc in enrolled.items() if seen.get(doc_id, 0) != doc["tile_count"]}
+        # What a search sees of a document the tiler serves must be all of it.
+        wrong = self.unindexed(docs, seen)
 
         return {
             "tiler_docs": len(docs),
@@ -510,17 +509,19 @@ class Run:
             "qdrant_points": sum(points.values()),
             "qdrant_points_a_search_sees": sum(seen.values()),
             "points_without_a_tiler_doc": sorted(set(points) - set(docs))[:20],
-            "pending_docs": sorted(doc_id for doc_id, doc in docs.items() if marker(doc) == 0)[:20],
-            "unmarked_docs": sorted(doc_id for doc_id, doc in docs.items() if marker(doc) is None)[:20],
-            "enrolled_docs_with_wrong_point_count": dict(list(wrong.items())[:20]),
+            "docs_not_whole_in_the_search": dict(list(wrong.items())[:20]),
         }
 
 
     @staticmethod
-    def marker(doc: dict) -> int | None:
-        """The enroll marker of a tiler doc: 0 = pending, a time = enrolled, None = virag
-        never marked it."""
-        return (doc.get("metadata") or {}).get("virag_enrolled_at")
+    def unindexed(docs: dict[str, dict], seen: Counter) -> dict[str, list[int]]:
+        """The documents the tiler serves that a search does not see whole:
+        doc_id → [points seen, tiles]."""
+        return {
+            doc_id: [seen.get(doc_id, 0), doc["tile_count"]]
+            for doc_id, doc in docs.items()
+            if doc["complete"] and not doc.get("quarantined") and seen.get(doc_id, 0) != doc["tile_count"]
+        }
 
 
     # ------------------------------------------------------------------ #
@@ -759,8 +760,7 @@ class Run:
             "latency": {"met": not slower, "p95_first_vs_last_third": slower},
             "memory": {"met": not heavier, "rss_after_seed_vs_last": heavier},
             "invariant": {
-                "met": not (invariant["points_without_a_tiler_doc"] or invariant["pending_docs"]
-                            or invariant["unmarked_docs"] or invariant["enrolled_docs_with_wrong_point_count"]),
+                "met": not (invariant["points_without_a_tiler_doc"] or invariant["docs_not_whole_in_the_search"]),
             },
         }
 
@@ -816,7 +816,7 @@ def main() -> None:
                         help="a stub upstream's fault for a part of the load, e.g. reranker:hangs=1@80-160; may be given more than once")
     parser.add_argument("--sample-every", type=float, default=5, help="seconds between looks at the replicas' metrics")
     parser.add_argument("--settle", type=float, default=240, help="at most this long for the job and reconcile to finish")
-    parser.add_argument("--quiet", type=float, default=35, help="this long with nothing running or pending = settled")
+    parser.add_argument("--quiet", type=float, default=35, help="this long with nothing running and nothing left to index = settled")
     parser.add_argument("--timeout", type=float, default=600, help="a request's read timeout")
     parser.add_argument("--latency-growth", type=float, default=1.5, help="last third's p95 may be this many times the first third's")
     parser.add_argument("--memory-growth", type=float, default=1.5, help="a replica's RSS may end this many times what it was after the seed")

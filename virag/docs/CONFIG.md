@@ -48,7 +48,7 @@ the reranker (`RERANKER_TOP_N`, `RERANKER_THRESHOLD`) — see
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `VIRAG_ENROLL_BATCH_SIZE` | no | `32` | Tiles gathered per embed+upsert step in `/enroll`, self-heal and `/revision` (≥ 1). Independent of how the retriever batches its requests. |
+| `VIRAG_ENROLL_BATCH_SIZE` | no | `32` | Tiles gathered per embed+upsert step in `/enroll` and in a reconcile pass (so in `/revision` too) (≥ 1). Independent of how the retriever batches its requests. |
 
 ## Reconcile (enroll self-repair)
 
@@ -58,8 +58,7 @@ interval — repairing partial/orphaned enrolls and propagating tiler deletes. S
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `VIRAG_SELF_HEAL` | no | `true` | On reconcile, enroll an abandoned pending doc again from the tiler's stored tiles when the tiler doc is complete and not quarantined (else just drop its partial points and leave it for re-enroll). |
-| `VIRAG_RECONCILE_INTERVAL_SEC` | no | `300` | Seconds between periodic reconcile passes (≥ 0); on the same beat a process picks up a revision / rollback job left after its alias move. `0` disables the loop — the one-shot startup pass still runs. |
+| `VIRAG_RECONCILE_INTERVAL_SEC` | no | `3600` | Seconds between reconcile passes over the serving collection (≥ 0): it is compared with the tiler, what the tiler no longer serves is deleted, what it holds and the search does not see whole is indexed from the stored tiles. A pass has something to do only after a document was deleted in the tiler, or put there past virag, or an enroll was cut short by the death of its process — hence an hour; it also runs at every start, and a revision runs its own. On the same beat a process picks up a revision / rollback job left after its alias move. `0` disables the loop — the startup pass still runs. |
 
 ## Render version & revision
 
@@ -152,7 +151,7 @@ silent. The clients take no HTTP proxy from the environment.
 | `RETRIEVER_MODEL_NAME` | no | `retriever-model` | Retriever model name (must match `SERVED_MODEL_NAME` in `serve_retriever.sh`). |
 | `RETRIEVER_API_KEY` | no | `dummy` | Bearer key for the retriever server (must match `RETRIEVER_DEPLOY_API_KEY` in `deploy/retriever/.env`). |
 | `RETRIEVER_BATCH_SIZE` | no | `32` | Items per embedding request (≥ 1): always for texts, for images only when image batching is on. |
-| `RETRIEVER_MAX_CONCURRENCY` | no | `32` | Max concurrent **bulk** requests — enroll, self-heal, revision (≥ 0; `0` = unlimited; must be ≤ `RETRIEVER_MAX_CONNECTIONS`). Chat queries bypass it, so keep it below the pool size to leave them headroom. |
+| `RETRIEVER_MAX_CONCURRENCY` | no | `32` | Max concurrent **bulk** requests — enroll, reconcile, revision (≥ 0; `0` = unlimited; must be ≤ `RETRIEVER_MAX_CONNECTIONS`). Chat queries bypass it, so keep it below the pool size to leave them headroom. |
 | `RETRIEVER_BULK_PRIORITY` | no | `0` | `0` = never send `priority` (portable to any OpenAI-compatible API). `> 0` tags bulk requests with this vLLM priority (lower = served earlier; queries stay at the default `0`), so the server schedules chat queries ahead of queued bulk work. Requires the retriever to run with `--scheduling-policy priority`; verified at startup. |
 | `RETRIEVER_IMAGE_BATCHING` | no | `auto` | `auto` — probe at startup whether the upstream accepts several images per request (a vLLM batch of chat conversations) and fall back to one per request if not; `on` — require it (startup fails otherwise); `off` — always one image per request. |
 | `RETRIEVER_TIMEOUT_SEC` | no | `60` | Per-read deadline: max silence between bytes (≥ 1). |

@@ -115,6 +115,45 @@ def test_mark_completed_of_no_docs_asks_nothing(monkeypatch):
     asyncio.run(store.mark_completed([]))
 
 
+def _scrolling(store, monkeypatch, pages):
+    """Answer `scroll` with these pages of payloads; return the calls made."""
+    calls = []
+
+    async def scroll(**kwargs):
+        calls.append(kwargs)
+        page = pages[len(calls) - 1]
+
+        return [SimpleNamespace(payload=payload) for payload in page], (len(calls) if len(calls) < len(pages) else None)
+
+    monkeypatch.setattr(store.qdrant, "scroll", scroll)
+
+    return calls
+
+
+def test_completed_points_counts_per_document_what_a_search_sees(monkeypatch):
+    store = _store()
+    calls = _scrolling(store, monkeypatch, [
+        [{"doc_id": "whole", "completed": True}, {"doc_id": "whole", "completed": True}, {"doc_id": "partly", "completed": True}],
+        [{"doc_id": "partly"}, {"doc_id": "unmarked"}, {"doc_id": "unmarked", "completed": False}],
+    ])
+
+    held = asyncio.run(store.completed_points(collection="c__v2"))
+
+    assert held == {"whole": 2, "partly": 1, "unmarked": 0}             # a document with points nobody marked is there, with 0
+    assert [(call["collection_name"], call["offset"], call["scroll_filter"]) for call in calls] == [("c__v2", None, None), ("c__v2", 1, None)]
+    assert calls[0]["with_payload"] == ["doc_id", "completed"] and calls[0]["with_vectors"] is False
+
+
+def test_completed_points_of_some_documents_asks_for_them_only(monkeypatch):
+    store = _store()
+    calls = _scrolling(store, monkeypatch, [[{"doc_id": "a", "completed": True}]])
+
+    assert asyncio.run(store.completed_points(doc_ids=["a", "b"])) == {"a": 1}
+    assert calls[0]["scroll_filter"].must[0].match.any == ["a", "b"]
+
+    assert asyncio.run(store.completed_points(doc_ids=[])) == {} and len(calls) == 1   # nothing asked for nothing
+
+
 def test_a_new_collection_is_indexed_by_doc_id_and_by_the_mark(monkeypatch):
     store = _store()
     calls = []

@@ -26,8 +26,8 @@ re-enrolls; a revision or a rollback every so often) → wait for the stand to s
 compare Qdrant with the tiler. `--chat N` is a closed loop of N callers; `--chat-rate R`
 is R questions a second whether or not the earlier ones were answered — above what the
 stub's VLM can serve that is an overload. `--reenroll-recent N` keeps the re-enrolls to
-the N newest documents, the ones a revision in flight has in its journal: its sync and
-the re-enrolls then meet on the same documents.
+the N newest documents, the ones a revision in flight is still to index into its build:
+its passes and the re-enrolls then meet on the same documents.
 
 The report (`python load.py --help` for every knob) ends with a `verdict`:
 
@@ -38,7 +38,7 @@ The report (`python load.py --help` for every knob) ends with a `verdict`:
 | `refusals` | a question too long for the retriever (one in `--long-share`) is answered 4xx, never "come back later" |
 | `latency` | the p95 of the last third of the run is at most `--latency-growth` × the first third's |
 | `memory` | a replica's RSS ends at most `--memory-growth` × what it was after the seed |
-| `invariant` | every Qdrant point belongs to a tiler doc; every enrolled doc has exactly its tiles as points a search sees (marked completed); no doc is left pending (enroll begun, never finished) or unmarked (taken by the tiler, never by virag) |
+| `invariant` | every Qdrant point belongs to a tiler doc; every doc the tiler serves has exactly its tiles as points a search sees (marked completed); no doc is left pending (enroll begun, never finished) or unmarked (taken by the tiler, never by virag) |
 
 Every request carries `X-Request-ID: load-<kind>-<n>`; a failure listed in the report is
 found by it in `docker compose logs virag-a virag-b tiler`.

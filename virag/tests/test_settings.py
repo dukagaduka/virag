@@ -19,7 +19,7 @@ def _base_env(monkeypatch):
 
 
 _ALL_KEYS = {
-    "VIRAG_SELF_HEAL", "VIRAG_RECONCILE_INTERVAL_SEC", "VIRAG_REVISION_DRAIN_TIMEOUT_SEC",
+    "VIRAG_RECONCILE_INTERVAL_SEC", "VIRAG_REVISION_DRAIN_TIMEOUT_SEC",
     "QDRANT_GRPC_PORT", "QDRANT_TIMEOUT_SEC", "QDRANT_MAX_RETRIES", "QDRANT_CHUNK_SIZE", "QDRANT_MAX_BATCH_CHUNKS",
     "VIRAG_API_KEY", "VIRAG_ADMIN_API_KEY", "TILER_API_KEY", "QDRANT_API_KEY", "RETRIEVER_TOP_K", "RETRIEVER_THRESHOLD",
     "VIRAG_FRAMING_TEXT", "QDRANT_BASE_URL", "QDRANT_COLLECTION_NAME", "QDRANT_VECTOR_SIZE",
@@ -49,6 +49,7 @@ def test_defaults(monkeypatch):
     assert s.retriever_settings.top_k == 5
     assert s.retriever_settings.threshold is None
     assert s.retriever_settings.signature_threshold == 0.01
+    assert s.reconcile_settings.interval_sec == 3600
     assert s.rag_settings.framing_text == _DEFAULT_FRAMING_TEXT
     assert s.qdrant_settings.vector_size == 768
     assert s.qdrant_settings.distance_type == Distance.COSINE
