@@ -13,6 +13,9 @@ tile, then `Committed` — and turns it into points:
      yet.
   4. `Committed` ends the write: the document's points are marked completed, all at
      once (`QdrantStore.mark_completed`) — from here a search finds the document, whole.
+  5. Before it answers, the enroll looks at the alias again: if a revision or a rollback
+     moved it meanwhile, the document is indexed into the collection now serving too.
+     An enroll that answered 200 left its document whole where the search looks.
 
 A document whose ingest fails right after `Begin` may be gone from the tiler before its
 metadata is patched; the enroll then ends with what the stream failed with, not with the
@@ -49,7 +52,7 @@ from virag.clients.qdrant_store import QdrantStore, TilePoint
 from virag.clients.retriever_client import RetrieverClient
 from virag.clients.tiler_client import Begin, Committed, Event, Tile, TilerClient, TilerDoc
 from virag.coordination import Coordinator, EnrollInProgress
-from virag.errors import ApiError, bad_gateway
+from virag.errors import ApiError, bad_gateway, not_ready
 from virag.settings import EnrollSettings
 from virag.utils import chunked, gather
 
@@ -172,6 +175,8 @@ class Enroller:
                     # Only now does a search see the document, and it sees it whole.
                     await self.store.mark_completed([doc_id], collection=collection)
 
+                    await self._follow_the_alias(TilerDoc(doc_id, begin.doc_type, committed.tile_count, begin.render_version), collection)
+
                 except Exception:
                     await self._rollback(doc_id, collection)
                     raise
@@ -185,6 +190,27 @@ class Enroller:
             "tile_count": committed.tile_count,
             "enrolled": enrolled,
         }
+
+
+    async def _follow_the_alias(self, doc: TilerDoc, written: str) -> None:
+        """Before an enroll answers: its document is whole in the collection that serves
+        now. A revision or a rollback may have moved the alias while the enroll wrote
+        the collection it had resolved; the document — the tiler holds it by now — is
+        then indexed into the one serving, from the stored tiles, still held by this
+        enroll. So nobody has to wait for enrolls in flight when an alias moves."""
+        while (serving := await self.store.serving_physical()) != written:
+            log.info("enroll: the alias moved to %s meanwhile; doc_id=%s is indexed there too", serving, doc.doc_id)
+
+            await self.store.delete_by_doc(doc.doc_id, collection=serving)
+
+            if await self.reembed([doc], serving):
+                raise not_ready(
+                    "The collection was replaced while the document was being enrolled, and it could not be "
+                    "indexed into the new one; send it again",
+                    doc_id=doc.doc_id,
+                )
+
+            written = serving
 
 
     async def _begin(self, events: AsyncIterator[Event]) -> Begin:

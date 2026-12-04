@@ -105,7 +105,8 @@ RECONCILE_DOCS = Counter(
 REVISION_RUNNING = Gauge("virag_revision_running", "1 while this process runs a revision / rollback job", ["kind"])
 REVISION_JOBS = Counter(
     "virag_revision_jobs_total",
-    "Jobs this process ran, by the state they ended in: succeeded | degraded | failed | interrupted",
+    "Jobs this process ran, by the state they ended in: succeeded | degraded (the alias moved, "
+    "the pass after it fell short) | failed (nothing changed)",
     ["kind", "state"],
 )
 REVISION_DOCS = Counter(

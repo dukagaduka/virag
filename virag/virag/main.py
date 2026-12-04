@@ -191,11 +191,9 @@ async def lifespan(app: FastAPI):
         stack.push_async_callback(revision.close)
 
         async def upkeep() -> None:
-            """What a process does at startup and then on the reconcile interval: finish a
-            job left after its alias move, then bring the serving collection to what the
-            tiler holds (in the process leading reconcile)."""
+            """What a process does at startup and then on the reconcile interval: bring the
+            serving collection to what the tiler holds (in the process leading reconcile)."""
             with RequestId.scope("upkeep"):
-                await revision.resume_orphaned()
                 await reconciler.run()
 
         # Repair what an earlier crash left before serving.

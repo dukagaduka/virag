@@ -9,24 +9,28 @@ A revision is reconcile (`Reconciler.reconcile`) given another collection:
   1. Resolve the serving collection, drop any leftover target, create `<serving>__vN+1`
      and stamp it with what it is built from: the tiler's render_version and this
      process's retriever (`Binding.stamp`).
-  2. A reconcile pass over it: the collection is empty, so every document the tiler can
-     serve is indexed. Then another: what was enrolled while the first one ran is in the
-     tiler by now, and missing here. Docs still failing abort the job without a swap —
-     the old collection keeps serving.
+  2. Reconcile passes over it, until one finds nothing to do: the first fills the empty
+     collection with every document the tiler can serve, the next ones add what the
+     tiler took meanwhile — less each time. At most `BUILD_PASSES` of them: under a
+     steady stream of enrolls the build is swapped in as it is, and step 4 closes the
+     rest. Docs still failing abort the job without a swap — the old collection keeps
+     serving.
   3. Check the job is still this process's and the tiler still renders what the build
      was made from, then swap the alias. The replaced collection is retained as the
      rollback target; whoever takes a document from now on writes into the new one.
-  4. Wait (up to VIRAG_REVISION_DRAIN_TIMEOUT_SEC) for the enrolls in flight: one of them
-     may still be writing into the old collection.
-  5. A reconcile pass over the collection now serving: whatever was enrolled into the
-     old one since step 2 is in the tiler and not here, and is indexed.
+  4. A reconcile pass over the collection now serving: whatever was enrolled into the
+     old one since the build's last pass is in the tiler and not here, and is indexed.
+     An enroll still in flight at the swap needs no waiting for: when it is done it finds
+     the alias moved and indexes its document into the new collection itself
+     (`Enroller`).
 
-A job that stops before it moved the alias leaves the serving collection as it was: the
-next request starts from scratch. One that stops after — during steps 4 and 5, or the
-same stretch of a rollback — has left the alias on a collection that lacks a few
-documents; its status stays `running`, and any live process finishes it
-(`resume_orphaned`, at startup and on the reconcile interval). Nothing but the names of
-the collections is needed for that: what is missing is found by looking.
+A job is all or nothing up to its alias move: one that stops before it — its process
+died or was shut down, a backend failed it — leaves the serving collection as it was,
+its build is dropped, and the next request starts from scratch. After the move there is
+nothing left that only the job could do: the pass of step 4 is the same one the
+reconcile leader runs on its interval and every process runs when it starts. A job that
+stops there ends `degraded` — the alias has moved, the collection may lack a few
+documents until that pass.
 
 A collection is bound to the render_version its tiles were embedded from (collection
 metadata; every point carries it too, and chat refuses a tile the tiler now renders by
@@ -38,11 +42,12 @@ A collection is bound as well to the retriever that embedded it, by its signatur
 (`Binding`): a revision is how a collection another retriever built is replaced, and so
 how a new retriever model is rolled out.
 
-A rollback repoints the alias to the retained collection, waits for the enrolls in
-flight (they may be writing into the abandoned one), drops it and runs a reconcile pass
-over the restored one — what was enrolled, or deleted, since it stopped serving. It is
-refused when that collection was embedded from another render_version than the tiler's,
-or by another retriever than the one configured now.
+A rollback repoints the alias to the retained collection, runs a reconcile pass over it
+— what was enrolled, or deleted, since it stopped serving — then waits (up to
+VIRAG_REVISION_DRAIN_TIMEOUT_SEC) for the enrolls that were in flight at the repoint and
+drops the abandoned collection: one of them may still be writing into it, and must not
+lose it mid-write. It is refused when the retained collection was embedded from another
+render_version than the tiler's, or by another retriever than the one configured now.
 """
 
 from __future__ import annotations
@@ -70,6 +75,10 @@ class RevisionManager:
     happens and when: what a collection holds is the Reconciler's to bring to what the
     tiler holds."""
 
+    # Reconcile passes over a build before it is swapped in as it is: the first fills it,
+    # each next one adds what the tiler took during the one before.
+    BUILD_PASSES = 5
+
     def __init__(
         self,
         store: QdrantStore,
@@ -92,8 +101,8 @@ class RevisionManager:
         self._task: asyncio.Task | None = None
         self.status: dict = {}
 
-        # Whether this process's job has moved the alias: from there on it is finished,
-        # by this process or by another, never failed.
+        # Whether this process's job has moved the alias: a job that stops before is
+        # failed, one that stops after is degraded.
         self._alias_moved = False
 
 
@@ -183,52 +192,9 @@ class RevisionManager:
             log.info("revision: not started here: %s", e.message)
 
 
-    async def resume_orphaned(self) -> None:
-        """Finish a job that stopped after moving the alias — its process died or was shut
-        down, or a backend failed it: what is left is the wait for the enrolls in flight
-        and the reconcile pass over the collection now serving. Any process may try, at
-        any time; taking the job over settles who does it. A job that stopped before its
-        alias move is left alone."""
-        if self.running or await self._resumable_orphan() is None:
-            return
-
-        if await self.coordinator.acquire_revision() is not None:
-            return                                                  # a live process has it
-
-        try:
-            # Looked at again under the job: it may have been finished since the first look.
-            orphan = await self._resumable_orphan()
-            if orphan is None:
-                await self.coordinator.release_revision()
-
-                return
-
-            self.status = {
-                **{key: value for key, value in orphan.items() if key != "interrupted"},
-                "owner": self.coordinator.identity,
-                "resumed_at": int(time.time()),
-            }
-            await self.coordinator.set_status(self.status)
-
-        except BaseException:
-            await self.coordinator.release_revision()
-            raise
-
-        left_by = orphan["owner"]
-        log.warning("%s: finishing the job %s/%s left after its alias move", orphan["kind"], left_by.get("host"), left_by.get("pid"))
-
-        if orphan["kind"] == "rollback":
-            job = self._after_repoint(orphan["abandoned"])
-        else:
-            job = self._after_swap()
-
-        self._task = asyncio.create_task(self._guarded(job))
-
-
     async def close(self) -> None:
-        """Cancel this process's job on shutdown. One still building is failed, and the
-        next revision rebuilds from scratch; one past its alias move is left `running`,
-        for `resume_orphaned` to finish."""
+        """Cancel this process's job on shutdown: failed if it had not moved the alias —
+        the next revision rebuilds from scratch — degraded if it had."""
         if not self.running:
             return
 
@@ -278,8 +244,9 @@ class RevisionManager:
 
     async def _guarded(self, job) -> None:
         """Run a job and record its outcome; a failure never escapes the task. A job
-        stopped past its alias move is not failed: its status stays `running`, the job
-        is released, and `resume_orphaned` finishes it — here or in another process."""
+        that stops before its alias move is failed and has changed nothing; one that
+        stops after is degraded — the alias stays moved, and what the collection now
+        serving may lack is the next reconcile pass's to index."""
         self._alias_moved = False
         kind = self.status["kind"]
         metrics.REVISION_RUNNING.labels(kind).set(1)
@@ -288,24 +255,16 @@ class RevisionManager:
             await job
 
         except asyncio.CancelledError:
-            if not self._alias_moved:
-                self._finish("failed", error="cancelled (shutdown)")
-
+            self._finish("degraded" if self._alias_moved else "failed", error="cancelled (shutdown)")
             raise
 
         except Exception as e:  # noqa: BLE001 - surfaced through the status, not the loop
             log.exception("%s failed", self.status["kind"])
-
-            if self._alias_moved:
-                self.status["interrupted"] = repr(e)
-            else:
-                self._finish("failed", error=repr(e))
+            self._finish("degraded" if self._alias_moved else "failed", error=repr(e))
 
         finally:
-            # One left `running` was stopped past its alias move: another run finishes it.
-            state = self.status["state"]
             metrics.REVISION_RUNNING.labels(kind).set(0)
-            metrics.REVISION_JOBS.labels(kind, "interrupted" if state == "running" else state).inc()
+            metrics.REVISION_JOBS.labels(kind, self.status["state"]).inc()
 
             try:
                 await self.coordinator.set_status(self.status)
@@ -340,25 +299,31 @@ class RevisionManager:
         swapped = False
 
         try:
-            # Twice: what was enrolled while the first pass ran is in the tiler by now.
-            first = await self.reconciler.reconcile(collection=target)
-            second = await self.reconciler.reconcile(collection=target)
+            # Until a pass finds nothing to do: what was enrolled while one ran is in the
+            # tiler by the next. Bounded — under a steady stream of enrolls the build is
+            # swapped in as it is, and the pass after the swap closes the rest.
+            reembedded = 0
 
-            refused = first.refused or second.refused
-            if refused is not None:
+            for _ in range(self.BUILD_PASSES):
+                last = await self.reconciler.reconcile(collection=target)
+                reembedded += last.indexed
+
+                await self._update(total=last.listed, skipped=last.listed - last.wanted, reembedded=reembedded)
+
+                if last.refused is not None or last.settled:
+                    break
+
+            if last.refused is not None:
                 # Not the collection the job set out to build any more — the tiler's
                 # render changed, or the retriever.
-                self._finish("failed", error=f"{refused}; alias not swapped")
+                self._finish("failed", error=f"{last.refused}; alias not swapped")
 
                 return
 
-            failed = second.failed
-            reembedded = first.indexed + second.indexed
+            failed = last.failed
 
             # Incomplete or quarantined docs have no servable tiles; leave them for a re-enroll.
-            await self._update(total=second.listed, skipped=second.listed - second.wanted, reembedded=reembedded)
-
-            metrics.REVISION_DOCS.labels("skipped").inc(second.listed - second.wanted)
+            metrics.REVISION_DOCS.labels("skipped").inc(last.listed - last.wanted)
             metrics.REVISION_DOCS.labels("reembedded").inc(reembedded)
             metrics.REVISION_DOCS.labels("reembed_failed").inc(len(failed))
 
@@ -401,26 +366,18 @@ class RevisionManager:
                 except Exception as e:  # noqa: BLE001 - never mask the original outcome
                     log.error("revision: cannot drop aborted build %s: %r", target, e)
 
-        await self._after_swap()
-
-
-    async def _after_swap(self) -> None:
-        """A revision from its alias swap on — also how a process finishes one that
-        stopped here: nothing is needed but the collection now serving."""
+        # From here the job cannot fail, only fall short: the alias has moved.
         self._alias_moved = True
-
         await self._update(phase="syncing")
 
-        if not await self.coordinator.drain(self.drain_timeout):
-            log.warning("revision: enrolls that may be writing into the replaced collection still running after %ss", self.drain_timeout)
-
+        # What was enrolled into the replaced collection since the build's last pass. An
+        # enroll still in flight follows the alias by itself when it is done.
         self._conclude(await self.reconciler.reconcile())
 
 
     async def _rollback(self, abandoned: str, restored: str) -> None:
         store = self.store
 
-        # Published before the repoint: what it takes to finish the job from there on.
         await self._update(collection=restored, abandoned=abandoned, phase="repointing")
 
         if not await self.coordinator.owns_revision():
@@ -431,35 +388,21 @@ class RevisionManager:
         await store.rollback_alias(restored)
         log.warning("rollback: alias now → %s; dropping %s once the enrolls in flight are done", restored, abandoned)
 
-        await self._after_repoint(abandoned)
-
-
-    async def _after_repoint(self, abandoned: str) -> None:
-        """A rollback from its alias repoint on — also how a process finishes one that
-        stopped here."""
         self._alias_moved = True
-
         await self._update(phase="syncing")
 
+        # What was enrolled since the restored collection stopped serving exists only in
+        # the abandoned one — and in the tiler.
+        last = await self.reconciler.reconcile()
+
+        # An enroll in flight at the repoint may still be writing into the abandoned
+        # collection: it must not lose it mid-write. Done, it follows the alias by itself.
         if not await self.coordinator.drain(self.drain_timeout):
             log.warning("rollback: enrolls that may be writing into %s still running after %ss", abandoned, self.drain_timeout)
 
-        await self.store.drop_collection(abandoned)
+        await store.drop_collection(abandoned)
 
-        # What was enrolled since the restored collection stopped serving exists only in
-        # the dropped one — and in the tiler.
-        self._conclude(await self.reconciler.reconcile())
-
-
-    async def _resumable_orphan(self) -> dict | None:
-        """The status of a job nobody is running that had moved the alias already — the
-        serving collection is the one it was moving the alias to; None otherwise."""
-        orphan = await self.coordinator.orphaned_job()
-
-        if orphan is None or orphan.get("collection") != await self.store.serving_physical():
-            return None
-
-        return orphan
+        self._conclude(last)
 
 
     def _conclude(self, last: Pass) -> None:

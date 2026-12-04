@@ -207,8 +207,9 @@ virag serves through a stable Qdrant **alias**; `/revision` builds a new physica
 collection alongside the live one, indexes every *complete* tiler doc into it, then
 **atomically** repoints the alias. The live collection keeps serving the entire time.
 What is enrolled meanwhile lands in the live collection and in the tiler; the new
-collection is compared with the tiler once more before the swap and once after it, and
-what it lacks is indexed. If any document still fails after a retry, the alias is **not** swapped
+collection is compared with the tiler again until it lacks nothing (a few times at
+most), and once more after the swap. An enroll still running at the swap puts its
+document into the new collection itself before it answers. If any document still fails after a retry, the alias is **not** swapped
 and the old collection keeps serving. The replaced collection is kept for
 [`/revision/rollback`](#post-revisionrollback) until the next revision.
 
@@ -253,15 +254,15 @@ was refused, `error`; they stay out of the search until a reconcile pass indexes
 or `failed` (`error`, and `failed_doc_ids` when the alias was not swapped). `synced` is
 how many documents the pass after the alias move indexed.
 
-**A job is failed only before it moved the alias.** From the swap (a rollback's repoint)
-on, what is left — waiting for the enrolls in flight, the reconcile pass over the collection now serving —
-is always finished: if the process running it dies, is shut down, or a backend fails
-it, the status stays `running` (with `interrupted: "<the error>"` in the last case) and
-a live virag process picks the job up at startup or at its next reconcile interval,
-adding `resumed_at`. A job whose process died reads meanwhile as `failed` with
-`error: "owner lost (<host>/<pid>)"`: if it had swapped, it turns `running` again by
-itself; if it had not, `POST /revision` again. With `VIRAG_RECONCILE_INTERVAL_SEC=0`
-nothing is picked up between restarts.
+**A job is failed only before it moved the alias**, and then it has changed nothing:
+the old collection keeps serving, `POST /revision` again. From the swap (a rollback's
+repoint) on, what is left is the reconcile pass over the collection now serving — the
+same one every virag process runs when it starts and the reconcile leader runs on
+`VIRAG_RECONCILE_INTERVAL_SEC`. If the process running the job dies, is shut down, or a
+backend fails that pass, the job ends `degraded` (`error`): the alias has moved, and
+the collection may lack a few documents until the next pass. A job whose process died
+reads as `failed` — or `degraded`, when the alias had moved — with
+`error: "owner lost (<host>/<pid>)"`.
 
 ## `POST /revision/rollback`
 

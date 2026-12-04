@@ -377,8 +377,96 @@ def test_revision_api_starts_in_background_and_reports_status():
 
 
 # ---------------------------------------------------------------------------
-# a job that stopped after moving the alias
+# a job that stops: failed before its alias move, degraded after
 # ---------------------------------------------------------------------------
+
+def test_the_build_takes_passes_until_one_finds_nothing_to_do_and_no_more_than_its_bound():
+    """Under a steady stream of enrolls no pass finds the build settled: it is swapped
+    in after BUILD_PASSES, and the pass after the swap indexes the rest."""
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("doc-0", 1)]
+    manager = _manager(store, tiler)
+    listing = tiler.docs
+    looks = []
+
+    async def docs():
+        seen = await listing()
+        looks.append(len(seen))
+
+        if not hasattr(store, "swapped_to"):
+            tiler.stored.append(_doc(f"doc-{len(looks)}", 1))           # another one comes in during every pass
+
+        return seen
+
+    tiler.docs = docs
+
+    status = _run_job(manager, manager.start)
+
+    assert status["state"] == "succeeded"
+    assert looks == [1, 2, 3, 4, 5, 6]                                  # five passes over the build, one after the swap
+    assert status["reembedded"] == RevisionManager.BUILD_PASSES and status["synced"] == 1
+    assert store.indexed() == {f"doc-{n}": 1 for n in range(6)}
+
+
+def test_a_job_failed_by_a_backend_after_its_swap_is_degraded_and_the_swap_stands():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("a", 1)]
+    manager = _manager(store, tiler)
+    listing = tiler.docs
+    swap = store.swap_alias
+
+    async def swap_then_the_tiler_goes_away(*args):
+        await swap(*args)
+        tiler.stored.append(_doc("late", 1))                           # enrolled into the old collection at the swap
+
+        async def unavailable():
+            raise ApiError(status_code=503, message="tiler is unavailable")
+
+        tiler.docs = unavailable
+
+    store.swap_alias = swap_then_the_tiler_goes_away
+
+    status = dict(_run_job(manager, manager.start))
+
+    assert status["state"] == "degraded" and "tiler is unavailable" in status["error"]
+    assert store.swapped_to == "c__v2" and store.dropped == []          # the swap stands, the build is not dropped
+    assert REVISION_ON not in manager.coordinator.valkey.values         # the job is over
+
+    tiler.docs = listing                                                # the tiler is back
+    done = asyncio.run(manager.reconciler.reconcile())                  # the pass every process runs anyway
+
+    assert done.indexed == 1 and store.indexed() == {"a": 1, "late": 1}
+
+
+def test_a_job_shut_down_after_its_swap_is_degraded():
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("a", 1)]
+    manager = _manager(store, tiler)
+    reconcile = manager.reconciler.reconcile
+
+    async def never_ending_after_the_swap(*, collection=None):
+        if collection is None:
+            await asyncio.Event().wait()                                # the pass over the collection now serving
+
+        return await reconcile(collection=collection)
+
+    manager.reconciler.reconcile = never_ending_after_the_swap
+
+    async def go():
+        await manager.start()
+
+        while manager.status.get("phase") != "syncing":
+            await asyncio.sleep(0.001)
+
+        await manager.close()                                           # shutdown
+
+        return dict(manager.coordinator.valkey.values[REVISION_STATUS][0])
+
+    left = asyncio.run(go())
+
+    assert left["state"] == "degraded" and "cancelled" in left["error"]
+    assert store.swapped_to == "c__v2"
+
 
 def _left_running(store, tiler, **status):
     """A job its process left `running` and died; returns the manager of another, live process."""
@@ -391,155 +479,53 @@ def _left_running(store, tiler, **status):
     return _manager(store, tiler, make_coordinator(store, valkey=valkey))
 
 
-def test_a_revision_left_after_its_swap_is_finished_by_another_process():
-    """Nothing of the dead process is needed but the name of the collection now serving:
-    what it lacks is found by looking."""
+def test_a_job_whose_process_died_reads_by_whether_its_alias_had_moved():
+    store, tiler = FakeStore(), FakeTiler()                             # serving c__v1
+
+    before = _left_running(store, tiler, kind="revision", collection="c__v2", phase="building")
+    after = _left_running(store, tiler, kind="rollback", collection="c__v1", abandoned="c__v2", phase="syncing")
+
+    assert asyncio.run(before.get_status())["state"] == "failed"        # POST /revision starts anew
+    assert asyncio.run(after.get_status())["state"] == "degraded"       # served already; a pass indexes the rest
+
+
+def test_a_new_job_takes_over_from_a_dead_one():
     store, tiler = FakeStore(), FakeTiler()
-    store.physical_name, store.previous_name = "c__v2", "c__v1"        # the swap happened
-    store.hold("built", 1)
-    tiler.stored = [_doc("built", 1), _doc("fresh", 1)]                 # fresh: enrolled into c__v1 at the swap
-    manager = _left_running(store, tiler, kind="revision", collection="c__v2", phase="building", reembedded=1)
-
-    status = _run_job(manager, manager.resume_orphaned)
-
-    assert status["state"] == "succeeded" and status["synced"] == 1
-    assert status["owner"]["token"] == manager.coordinator.token and "resumed_at" in status
-    assert status["reembedded"] == 1                                    # what the build published stays
-    assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["fresh"]   # the tail only, no rebuild
-    assert {u["collection"] for u in store.upserts} == {"c__v2"}
-    assert REVISION_ON not in manager.coordinator.valkey.values
-
-
-def test_a_revision_left_before_its_swap_is_not_resumed():
-    store, tiler = FakeStore(), FakeTiler()                             # still serving c__v1
+    tiler.stored = [_doc("a", 1)]
     manager = _left_running(store, tiler, kind="revision", collection="c__v2", phase="building")
 
-    async def go():
-        await manager.resume_orphaned()
+    status = _run_job(manager, manager.start)
 
-        return await manager.get_status()
-
-    status = asyncio.run(go())
-
-    assert manager._task is None and store.upserts == []
-    assert status["state"] == "failed" and "owner lost" in status["error"]   # POST /revision starts anew
+    assert status["state"] == "succeeded" and status["owner"]["token"] == manager.coordinator.token
 
 
-def test_a_rollback_left_after_its_repoint_is_finished_by_another_process():
+def test_rollback_waits_for_the_enrolls_in_flight_before_it_drops_the_abandoned_collection():
+    """An enroll that resolved the abandoned collection before the repoint may still be
+    writing into it: it is not dropped under the enroll."""
     store, tiler = FakeStore(), FakeTiler()
-    store.physical_name = "c__v1"                                       # repointed back already
-    store.hold("old", 1)
-    tiler.stored = [_doc("old", 1), _doc("new", 1)]
-    manager = _left_running(store, tiler, kind="rollback", collection="c__v1", abandoned="c__v2", phase="repointing")
-
-    status = _run_job(manager, manager.resume_orphaned)
-
-    assert status["state"] == "succeeded" and status["synced"] == 1
-    assert store.dropped == ["c__v2"]
-    assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["new"]
-
-
-def test_a_job_another_live_process_runs_is_not_touched():
-    store, tiler = FakeStore(), FakeTiler()
-    store.physical_name = "c__v2"
-    other = make_coordinator(store)
-    manager = _manager(store, tiler, make_coordinator(store, valkey=other.valkey))
-
-    async def go():
-        await other.acquire_revision()
-        await other.set_status({"kind": "revision", "state": "running", "owner": other.identity,
-                                "collection": "c__v2", "phase": "syncing"})
-        await manager.resume_orphaned()
-
-        return await manager.get_status()
-
-    status = asyncio.run(go())
-
-    assert manager._task is None
-    assert status["state"] == "running" and status["owner"]["token"] == other.token
-
-
-def test_of_two_processes_one_finishes_the_job():
-    store, tiler = FakeStore(), FakeTiler()
-    store.physical_name = "c__v2"
-    tiler.stored = [_doc("fresh", 1)]
-    first = _left_running(store, tiler, kind="revision", collection="c__v2", phase="syncing")
-    second = _manager(store, tiler, make_coordinator(store, valkey=first.coordinator.valkey))
-
-    async def go():
-        await first.resume_orphaned()
-        await second.resume_orphaned()                                  # sees a live process on it
-        await first._task
-        await second.resume_orphaned()                                  # and afterwards a concluded job
-
-        return first.status
-
-    status = asyncio.run(go())
-
-    assert status["state"] == "succeeded"
-    assert second._task is None
-    assert [p["doc_id"] for u in store.upserts for p in u["payloads"]] == ["fresh"]   # indexed once
-
-
-def test_a_job_failed_by_a_backend_after_its_swap_stays_running_and_is_finished_later():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [_doc("a", 1)]
-    manager = _manager(store, tiler)
-    listing = tiler.docs
-    swap = store.swap_alias
-
-    async def swap_then_the_tiler_goes_away(*args):
-        await swap(*args)
-
-        async def unavailable(*, filters=None):
-            raise ApiError(status_code=503, message="tiler is unavailable")
-
-        tiler.docs = unavailable
-
-    store.swap_alias = swap_then_the_tiler_goes_away
-
-    interrupted = dict(_run_job(manager, manager.start))
-
-    assert interrupted["state"] == "running" and "tiler is unavailable" in interrupted["interrupted"]
-    assert store.swapped_to == "c__v2" and store.dropped == []          # the swap stands
-    assert REVISION_ON not in manager.coordinator.valkey.values         # released, to be taken again
-
-    tiler.docs = listing                                           # the tiler is back
-    status = _run_job(manager, manager.resume_orphaned)
-
-    assert status["state"] == "succeeded" and "interrupted" not in status
-
-
-def test_a_job_shut_down_after_its_swap_is_finished_by_the_next_process():
-    store, tiler = FakeStore(), FakeTiler()
-    tiler.stored = [_doc("a", 1)]
+    store.physical_name, store.previous_name = "c__v2", "c__v1"
+    store.collection_metadata = {"c__v1": {"render_version": "rv-test"}}
     manager = _manager(store, tiler)
     manager.coordinator.DRAIN_POLL_SEC = 0.005
-    valkey = manager.coordinator.valkey
-    enrolling_elsewhere = make_coordinator(store, valkey=valkey)
-    successor = _manager(store, tiler, make_coordinator(store, valkey=valkey))
+    elsewhere = make_coordinator(store, valkey=manager.coordinator.valkey)
+    seen = {}
 
     async def go():
-        async with enrolling_elsewhere.enrolling("long"):               # the job waits for it after its swap
-            await manager.start()
+        async with elsewhere.enrolling("long"):
+            await manager.start_rollback()
 
             while manager.status.get("phase") != "syncing":
                 await asyncio.sleep(0.001)
 
-            await manager.close()                                       # shutdown
-            await manager.coordinator.close()
+            await asyncio.sleep(0.05)
+            seen["dropped while the enroll runs"] = list(store.dropped)
 
-        left = dict(valkey.values[REVISION_STATUS][0])
+        await manager._task
 
-        await successor.resume_orphaned()
-        await successor._task
+    asyncio.run(go())
 
-        return left, successor.status
-
-    left, status = asyncio.run(go())
-
-    assert left["state"] == "running" and "error" not in left          # not failed: to be finished
-    assert status["state"] == "succeeded" and status["owner"]["token"] == successor.coordinator.token
+    assert seen == {"dropped while the enroll runs": []}
+    assert store.dropped == ["c__v2"] and manager.status["state"] == "succeeded"
 
 
 def test_a_job_shut_down_while_building_is_failed():

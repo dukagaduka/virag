@@ -435,6 +435,51 @@ def test_failed_batch_is_retried_and_only_the_bad_doc_fails():
 
 
 # ---------------------------------------------------------------------------
+# the alias moved while the enroll wrote
+# ---------------------------------------------------------------------------
+def _swapping_at_the_first_upsert(store):
+    """A revision swaps the alias to c__v2 while the enroll is writing c__v1."""
+    upsert = store.upsert
+
+    async def upserting(vectors, points, *, collection=None):
+        await upsert(vectors, points, collection=collection)
+        store.physical_name = "c__v2"
+
+    store.upsert = upserting
+
+
+def test_an_enroll_leaves_its_document_whole_in_the_collection_that_serves_when_it_answers(make_client):
+    client, store, _, tiler = _client(make_client)
+    _swapping_at_the_first_upsert(store)
+
+    r = _enroll(client)
+
+    assert r.status_code == 200
+    assert store.indexed("c__v1") == {"doc-a": 2}                       # where it was writing: the rollback target keeps it
+    assert store.indexed("c__v2") == {"doc-a": 2}                       # where the search looks now
+    assert tiler.get_tile_calls == [("doc-a", 0), ("doc-a", 1)]         # from the tiler's stored tiles
+    assert _held(client) == {}
+
+
+def test_an_enroll_whose_alias_did_not_move_asks_the_tiler_for_nothing_more(make_client):
+    client, store, _, tiler = _client(make_client)
+
+    assert _enroll(client).status_code == 200
+    assert tiler.get_tile_calls == [] and store.indexed() == {"doc-a": 2}
+
+
+def test_an_enroll_that_cannot_follow_the_alias_fails_and_says_to_send_again(make_client):
+    client, store, _, tiler = _client(make_client)
+    _swapping_at_the_first_upsert(store)
+    tiler.fail_tiles = {("doc-a", 1)}
+
+    r = _enroll(client)
+
+    assert r.status_code == 503 and "send it again" in r.json()["error"]["message"]
+    assert store.indexed("c__v2") == {}                                 # nothing of it is seen where the search looks
+
+
+# ---------------------------------------------------------------------------
 # the mark: a search sees a document whole or not at all
 # ---------------------------------------------------------------------------
 def test_the_points_are_marked_once_the_last_of_them_is_written(make_client):

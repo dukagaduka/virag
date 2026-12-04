@@ -391,41 +391,36 @@ def test_status_of_a_job_whose_owner_died_is_failed():
     assert status["state"] == "failed" and "owner lost" in status["error"]
 
 
-def test_a_job_is_orphaned_when_it_reads_running_and_no_other_live_process_holds_it():
+def test_status_of_a_job_whose_owner_died_after_its_alias_move_is_degraded():
+    """The collection the job was moving the alias to serves: nothing to redo, and what
+    it may lack is the reconcile pass's to index."""
     store, a, b = _pair()
-    running = {"kind": "revision", "state": "running", "owner": a.identity}
 
     async def go():
-        seen = {}
-
         await a.acquire_revision()
-        await a.set_status(running)
-        seen["run by a live process"] = await b.orphaned_job()
-
+        await a.set_status({"kind": "revision", "state": "running", "owner": a.identity, "collection": store.physical_name})
         a.valkey.expire(lease_key(a))
-        seen["its process died"] = await b.orphaned_job()
 
-        await b.acquire_revision()                                      # b takes the job over…
-        seen["taken over, still unfinished"] = await b.orphaned_job()
-        await b.set_status({**running, "state": "succeeded", "owner": b.identity})
-        seen["concluded"] = await b.orphaned_job()
+        return await b.get_status()
 
-        await b.set_status({**running, "owner": b.identity})           # …or stops short and lets go
-        await b.release_revision()
-        seen["released unfinished"] = await b.orphaned_job()
+    status = asyncio.run(go())
 
-        return seen
+    assert status["state"] == "degraded" and "owner lost" in status["error"] and "after the alias move" in status["error"]
 
-    seen = asyncio.run(go())
 
-    assert {case: status is not None for case, status in seen.items()} == {
-        "run by a live process": False,
-        "its process died": True,
-        "taken over, still unfinished": True,
-        "concluded": False,
-        "released unfinished": True,
-    }
-    assert seen["its process died"] == running                         # as it was left
+def test_status_of_a_job_whose_owner_died_while_building_is_failed():
+    store, a, b = _pair()
+
+    async def go():
+        await a.acquire_revision()
+        await a.set_status({"kind": "revision", "state": "running", "owner": a.identity, "collection": "c__v2"})   # the build
+        a.valkey.expire(lease_key(a))
+
+        return await b.get_status()
+
+    status = asyncio.run(go())
+
+    assert status["state"] == "failed" and status["error"].startswith("owner lost") and "alias" not in status["error"]
 
 
 def test_status_without_any_job_is_idle():

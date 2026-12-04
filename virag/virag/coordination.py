@@ -138,8 +138,8 @@ class Coordinator:
         alias resolves to now, so every write and the rollback delete go there and the
         document lands in one collection whole.
 
-        The document is held before the alias is resolved: an enroll that still lands in
-        the collection a revision replaces is one drain waits for."""
+        The document is held before the alias is resolved; an enroll that finds the alias
+        moved when it is done indexes its document into the collection then serving."""
         name = self._enroll_key(doc_id)
 
         if await self._take(name) is not None:
@@ -200,10 +200,10 @@ class Coordinator:
 
 
     async def drain(self, timeout: float) -> bool:
-        """Wait for every enroll in flight right now to end — called after an alias
-        swap: one of them may still be writing into the collection that was replaced,
-        while whoever takes a document from now on resolves the new one. False if the
-        timeout ran out first."""
+        """Wait for every enroll in flight right now to end — called after a rollback's
+        repoint, before the abandoned collection is dropped: one of them may still be
+        writing into it, while whoever takes a document from now on resolves the restored
+        one. False if the timeout ran out first."""
         waited = await self.enrolling_now()
 
         def busy(now: dict[str, str]) -> bool:
@@ -251,28 +251,19 @@ class Coordinator:
 
     async def get_status(self) -> dict:
         """The current or last job's status, from any process. A running job whose
-        owner's lease is gone is reported failed: its process died mid-job."""
+        owner's lease is gone ended with its process: failed if the alias had not moved
+        — nothing changed; degraded if it had — the collection it was moving the alias
+        to serves, and the reconcile pass indexes what it may lack."""
         status = await self.valkey.get_json(REVISION_STATUS) or {"state": "idle"}
         owner = status.get("owner") or {}
 
         if status.get("state") == "running" and owner.get("token") and await self._owner_dead(owner["token"]):
-            return {**status, "state": "failed", "error": f"owner lost ({owner.get('host')}/{owner.get('pid')})"}
+            lost = f"owner lost ({owner.get('host')}/{owner.get('pid')})"
 
-        return status
+            if status.get("collection") == await self.store.serving_physical():
+                return {**status, "state": "degraded", "error": f"{lost} after the alias move"}
 
-
-    async def orphaned_job(self) -> dict | None:
-        """The status of a job that still reads `running` though no other live process
-        holds it — its process died, or it stopped short of its end — as it was left.
-        None when the last job concluded or another process is running one. (For a
-        process that is not running a job itself.)"""
-        status = await self.valkey.get_json(REVISION_STATUS) or {}
-        if status.get("state") != "running":
-            return None
-
-        holder = await self.valkey.get(REVISION_ON)
-        if holder not in (None, self.token) and not await self._owner_dead(holder):
-            return None
+            return {**status, "state": "failed", "error": lost}
 
         return status
 

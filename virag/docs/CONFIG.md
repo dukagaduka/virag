@@ -52,9 +52,10 @@ the reranker (`RERANKER_TOP_N`, `RERANKER_THRESHOLD`) — see
 
 ## Reconcile (enroll self-repair)
 
-virag keeps Qdrant a consistent subset of the tiler by reconciling at startup and on an
-interval — repairing partial/orphaned enrolls and propagating tiler deletes. See
-[ARCHITECTURE.md](ARCHITECTURE.md).
+A reconcile pass runs at startup and then on a fixed interval, in the process leading
+it: the serving collection is brought to what the tiler holds — what the tiler no longer
+serves is deleted, what it holds and the search does not see whole is indexed. See
+[ARCHITECTURE.md](ARCHITECTURE.md) §9.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
@@ -68,7 +69,7 @@ Chat answers `409 RENDER_VERSION_MISMATCH` for a tile the tiler renders by anoth
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `VIRAG_REVISION_ON_RENDER_MISMATCH` | no | `false` | At startup, when the collection was embedded from another `render_version` than the tiler's, start `/revision` right away. `false` → log a warning and wait for `POST /revision`. |
-| `VIRAG_REVISION_DRAIN_TIMEOUT_SEC` | no | `3600` | The longest a revision / rollback waits, after its alias swap, for the enrolls still writing into the replaced collection (≥ 1). An enroll outliving it finishes in the replaced collection and needs a re-enroll. |
+| `VIRAG_REVISION_DRAIN_TIMEOUT_SEC` | no | `3600` | The longest a rollback waits, after its repoint, for the enrolls still writing into the collection it abandons, before it drops that collection (≥ 1). An enroll outliving it fails when its collection goes; send the document again. A revision waits for no enroll. |
 
 ## Overload
 

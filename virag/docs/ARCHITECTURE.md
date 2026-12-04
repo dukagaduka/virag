@@ -223,11 +223,11 @@ which has to cover the upstream's longest silence.
   on by itself once the collection is rebuilt, here or in another process.
 - **Lease** — the process takes its lease in Valkey and starts the heartbeat that
   renews it (§10).
-- **Upkeep** — before serving, a process finishes a revision / rollback job left after
-  its alias move (`RevisionManager.resume_orphaned`, in the background) and runs one
-  reconcile pass (`Reconciler.run`; repairing any partial or orphaned enrolls left by an earlier
-  crash; in the process leading reconcile); a background task in every process repeats
-  both on `VIRAG_RECONCILE_INTERVAL_SEC`. See §9.
+- **Upkeep** — before serving, a process runs one reconcile pass over the serving
+  collection (`Reconciler.run`, in the process leading reconcile): whatever an earlier
+  crash left — an enroll cut short, a job stopped after its alias move — is found by
+  looking; a background task in every process repeats it on
+  `VIRAG_RECONCILE_INTERVAL_SEC`. See §9.
 - **render_version check** (`RevisionManager.revise_if_stale`) — a collection embedded
   from another `render_version` than the tiler's is logged; with
   `VIRAG_REVISION_ON_RENDER_MISMATCH=true` the revision starts right away, unless
@@ -297,9 +297,10 @@ documents enroll fully.
 - **One collection per write.** Taking the document also pins the enroll to the physical
   collection the alias resolves to then; every upsert and the rollback delete go there.
   A revision swapping the alias meanwhile never splits a document across two
-  collections: the pass that follows the swap finds the document missing from the new
-  one and indexes it there. With Valkey unreachable the document cannot be taken, and
-  the enroll answers `503 NOT_READY` before touching anything.
+  collections: when the enroll is done it finds the alias moved and indexes the whole
+  document into the new collection as well, before it answers (§9). With Valkey
+  unreachable the document cannot be taken, and the enroll answers `503 NOT_READY`
+  before touching anything.
 
 ## 9. Reconcile, the collection scheme & revision
 
@@ -364,37 +365,43 @@ fresh collection and swaps it in — reconcile given another collection: take th
 (`revision:on`, one across the cluster, §10); refuse while the tiler is not serving, and
 note its `render_version`; resolve the serving collection; drop any leftover `__vN+1`,
 create it and stamp it with what it is built from — that `render_version` and this
-process's retriever signature; run a reconcile pass over it (it is empty, so every
-document the tiler can serve is indexed), then another, for what the tiler took while
-the first one ran; abort without a swap (dropping the build) if docs still fail, or if a
-pass refused the build — the tiler's render or the retriever changed under it; abort
-likewise if the tiler's `render_version` changed since; check the job is still this
-process's (fencing: a process whose lease expired may have been replaced); swap the
-alias, keeping the replaced collection as the rollback target; wait up to
-`VIRAG_REVISION_DRAIN_TIMEOUT_SEC` for the enrolls in flight at that moment (one of them
-may still be writing into the old collection); run a reconcile pass over the collection
-now serving — whatever was enrolled into the old one since the build's last pass is in
-the tiler and not here, and is indexed. New writes are never mirrored into the build,
-and nothing records them: they are found by comparing with the tiler. Use it after a
+process's retriever signature; run reconcile passes over it until one finds nothing to
+do — the first fills the empty collection, each next one adds what the tiler took
+during the one before, less each time; at most `RevisionManager.BUILD_PASSES` (5), so
+that under a steady stream of enrolls the build is swapped in as it is; abort without a
+swap (dropping the build) if docs still fail, or if a pass refused the build — the
+tiler's render or the retriever changed under it; abort likewise if the tiler's
+`render_version` changed since; check the job is still this process's (fencing: a
+process whose lease expired may have been replaced); swap the alias, keeping the
+replaced collection as the rollback target; run a reconcile pass over the collection now
+serving — whatever was enrolled into the old one since the build's last pass is in the
+tiler and not here, and is indexed. New writes are never mirrored into the build, and
+nothing records them: they are found by comparing with the tiler. Use it after a
 retriever-model change and after a tiler render change. The request may land on any
 process: that process runs the job, and every process answers `GET /revision`.
 
-**Rollback** (`POST /revision/rollback`) repoints the alias to the retained collection,
-waits for the enrolls in flight (they may be writing into the abandoned one), drops it
-and runs a reconcile pass over the restored one — what was enrolled, or deleted, since
-it stopped serving — under the same job lock. It is refused when the retained collection
-was embedded from another `render_version` than the tiler's, or by another retriever.
+**No enroll is waited for at a swap.** An enroll writes the collection it resolved when
+it took its document, to the end; before it answers it resolves the alias again, and if
+a job moved it meanwhile, indexes the document into the collection now serving too —
+from the tiler's stored tiles, still holding the document (`Enroller`). An enroll that
+answered `200` left its document whole where the search looks. The pass after the swap
+skips a document such an enroll still holds, and finds everything else.
 
-**A job past its alias move is always finished.** Before the swap a job that stops is
-failed and costs nothing: the old collection keeps serving, the next request rebuilds.
-After it the alias points at a collection that may lack a few documents. So from the
-alias move on a job that stops (its process died or was shut down, a backend failed it)
-keeps the status `running` and lets go of `revision:on`; `resume_orphaned` — every
-process, at startup and on the reconcile interval — finds a `running` job nobody holds
-whose `collection` is the serving one, takes it over and runs only its tail: the wait
-for the enrolls in flight and the reconcile pass. The tail needs nothing of the process
-that died but the collections' names in the status: what is missing is found by
-looking — and the periodic pass would find it too, an interval later.
+**Rollback** (`POST /revision/rollback`) repoints the alias to the retained collection
+and runs a reconcile pass over it — what was enrolled, or deleted, since it stopped
+serving; then it waits for the enrolls that were in flight at the repoint
+(`VIRAG_REVISION_DRAIN_TIMEOUT_SEC` at most) and drops the abandoned collection: one of
+them may still be writing into it, and must not lose it mid-write. Under the same job
+lock. It is refused when the retained collection was embedded from another
+`render_version` than the tiler's, or by another retriever.
+
+**A job is all or nothing up to its alias move.** One that stops before it — its process
+died or was shut down, a backend failed it — is `failed` and has changed nothing: the old
+collection keeps serving, the build is dropped, the next request starts from scratch.
+After the move nothing is left that only the job could do: the pass over the collection
+now serving is the one the reconcile leader runs on its interval and every process runs
+when it starts. A job that stops there ends `degraded` — the alias has moved, the
+collection may lack a few documents until that pass — and nobody picks it up.
 
 **render_version.** The tiler binds `render_version` to its volume like geometry and
 never serves a doc rendered by another one; every tile it returns names its
@@ -449,25 +456,25 @@ nobody waits out the TTL.
   → `409` with its status; dead → `SET IFEQ` takes it over (the new job starts from
   scratch; a leftover build is dropped). The status is published only while the job is
   still this process's; a `running` status whose owner's lease is gone reads as
-  `failed: owner lost`. A job that reads `running` while no other live process holds
-  `revision:on` is orphaned (`Coordinator.orphaned_job`): finished if it had moved the
-  alias (§9), left for the next request otherwise. Before the swap (or the rollback's repoint) the job checks it
+  `failed: owner lost` — or `degraded` when the collection it names is the one serving:
+  the alias had moved. Before the swap (or the rollback's repoint) the job checks it
   still holds `revision:on` and its lease — the fencing that keeps a replaced process
   from swapping. On the way out it publishes the outcome and `DELIFEQ`s the lock.
 - *Enrolls.* An enroll takes its document (`enroll:<doc_id>`; held by a live process →
   `409 ENROLL_IN_PROGRESS`), then resolves the alias, and writes that collection to the
-  end.
+  end. Before it answers it resolves the alias again, and indexes its document into the
+  collection now serving if a job moved it meanwhile — so which collection an enroll
+  writes is not kept in Valkey, and a revision waits for no enroll.
 - *A reconcile pass* over the serving collection takes the documents it is about to
   write or delete the same way, a batch at a time (`Coordinator.holding`), and looks at
   them again once they are held: one a live process holds is left to that enroll, and an
   enroll that arrives meanwhile is refused until the batch is done. A pass over a build
   takes nothing — nobody else reads or writes it.
-- *Drain.* Right after the swap the job notes the documents being enrolled and polls
-  until those enrolls are over: any of them may have resolved the old collection, while
-  whoever takes a document later resolves the new one. Which collection an enroll
-  writes is therefore not kept in Valkey. Documents held by dead processes are ignored
-  and their keys dropped. The pass that follows indexes into the new collection whatever
-  those enrolls wrote into the old one.
+- *Drain.* A rollback drops the collection it abandoned, and an enroll that resolved
+  that collection before the repoint may still be writing into it. So after the repoint
+  the job notes the documents being enrolled and polls until those enrolls are over
+  (`VIRAG_REVISION_DRAIN_TIMEOUT_SEC` at most), then drops it. Documents held by dead
+  processes are ignored and their keys dropped.
 - *Reconcile lead.* Each tick, every process: lead already → run; `reconcile:on` free →
   `SET NX`; leader dead → `SET IFEQ`; else skip. The lead stays while the leader lives
   and moves within one TTL plus one interval after it dies.
@@ -476,8 +483,8 @@ nobody waits out the TTL.
 retries, on another process); `restart` brings it back under a new token. The documents it was
 enrolling are free once its lease is gone, and what it left of them — points nobody
 marked — is the next reconcile pass's to redo; a job it ran reads as `owner lost`: with the
-alias untouched the next `POST /revision` takes over, and with the alias moved a live
-process finishes it at its next upkeep (§9). Valkey unreachable: chat keeps serving, enroll answers `503 NOT_READY`, a job
+alias untouched it failed, and the next `POST /revision` takes over; with the alias
+moved it is `degraded`, and the reconcile pass indexes what the collection may lack (§9). Valkey unreachable: chat keeps serving, enroll answers `503 NOT_READY`, a job
 fails at its next step without swapping, reconcile skips its pass; past the TTL the
 processes restart on their expired leases. Nothing in Valkey is the record of any work:
 what is indexed is read from Qdrant and what there is to index from the tiler, so a

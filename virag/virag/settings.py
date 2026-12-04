@@ -203,12 +203,13 @@ class ReconcileSettings(_Section):
 
 class RevisionSettings(_Section):
     """What virag does when it starts against a collection embedded from another
-    render_version than the tiler's, and how long a job waits after its alias swap."""
+    render_version than the tiler's, and how long a rollback waits before it drops the
+    collection it abandoned."""
 
     model_config = SettingsConfigDict(env_prefix="VIRAG_")
 
     revision_on_render_mismatch: bool = False   # on → revise at startup; off → log, wait for POST /revision
-    revision_drain_timeout_sec: int = Field(3600, ge=1)  # the wait for enrolls still writing the replaced collection
+    revision_drain_timeout_sec: int = Field(3600, ge=1)  # a rollback's wait for enrolls still writing the abandoned collection
 
 
 class CoordinationSettings(_Section):
