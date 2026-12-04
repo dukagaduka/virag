@@ -9,23 +9,19 @@ from virag.responses import OrjsonResponse
 
 router = APIRouter()
 
-_DEPENDENCIES = ("store", "coordinator", "retriever", "tiler", "vlm")
-
 
 @router.get("/health", summary="Liveness")
 async def health():
     return {"status": "ok"}
 
 
-@router.get("/ready", summary="Readiness")
+@router.get("/ready", summary="Readiness: what the backends answer right now")
 async def ready(request: Request):
-    state = request.app.state
-    missing = [name for name in _DEPENDENCIES if not hasattr(state, name)]
+    """200 while every backend a chat with RAG needs answers, 503 otherwise; either way
+    the body names each backend's state (`Readiness`)."""
+    report = await request.app.state.readiness.report()
 
-    if missing:
-        return OrjsonResponse(status_code=503, content={"status": "not ready", "missing": missing})
-
-    return {"status": "ready"}
+    return OrjsonResponse(status_code=200 if report["status"] == "ready" else 503, content=report)
 
 
 @router.get("/metrics", summary="Prometheus metrics", operation_id="metrics")

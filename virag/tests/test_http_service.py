@@ -28,6 +28,9 @@ class _Service(HttpService):
     async def check_connection(self) -> None:
         pass
 
+    async def ping(self) -> None:
+        pass
+
 
 def _mock(service: HttpService, handler) -> list[httpx2.Request]:
     """Route the service's pooled client through `handler`; return the seen requests."""

@@ -149,8 +149,8 @@ Single-stage `Dockerfile` on `python:3.14-slim`:
   `stop_grace_period: 30s`, so `docker stop` always reaches the shutdown that hands back
   the lease, the revision job and the reconcile lead — instead of a SIGKILL leaving them
   to expire.
-- `HEALTHCHECK` curls `/health` — not `/ready`, which stays `503` for as long as a
-  rebuild after a tiler render change takes.
+- `HEALTHCHECK` curls `/health` — not `/ready`, which answers `503` for as long as a
+  backend is away: a container is not to be restarted for that.
 
 ```bash
 docker build -t virag:0.1.0 .
@@ -187,8 +187,19 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
 
 - **`GET /health`** — liveness; always `200`, touches nothing. The container
   `HEALTHCHECK` and the right liveness probe.
-- **`GET /ready`** — readiness; `503` with a `missing` list until every backend client
-  is wired, then `200`. The right signal for a readiness probe / load-balancer gate.
+- **`GET /ready`** — readiness, asked of the backends: each gets the cheapest call that
+  proves it is there and takes this process's requests (the alias in Qdrant, the
+  tiler's `/readyz`, `/models` of the retriever, the VLM and the reranker, a PING to
+  Valkey), with 2 s to answer. `200` while Qdrant, the tiler, the retriever and the VLM
+  answer — what a chat with RAG needs — `503` otherwise; the body names every backend's
+  state either way, and what exactly a backend said is logged once per change
+  (`ready: tiler is away (…)` / `ready: tiler answers again`). Valkey and the reranker
+  are told and do not decide: without Valkey chats are still answered, the reranker is
+  optional. Neither does a collection built by another retriever (`collection`):
+  `POST /revision` has to reach this very process. However many probes come, the
+  backends are asked at most once in 5 s. The right signal for a readiness probe /
+  load-balancer gate — bearing in mind that the backends are shared: when one is away,
+  every virag process says so at once.
 - **`GET /metrics`** — Prometheus metrics, open like the probes (no key; it tells
   rates and timings, never a document or a key). One exposition per process: scrape
   every replica. What is there:
@@ -234,8 +245,9 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
 
 The vLLM retriever server can take minutes to load a model; the tiler build (Chromium)
 can be slow too. Because `virag` retries until its fatal dependency checks pass, bring
-the stack up together and let it settle — `/ready` flips to `200` once the retriever, the
-tiler, the VLM and Valkey all answer and the tiler↔Qdrant binding is satisfied. For the tiler's
+the stack up together and let it settle — virag answers at all only once its startup
+checks have passed (every backend answers, the tiler↔Qdrant binding holds); from then on
+`/ready` says whether the backends still answer. For the tiler's
 own build (pinned Chromium layer, geometry guard) see
 [`../../doc-tiler/docs/DEPLOYMENT.md`](../../doc-tiler/docs/DEPLOYMENT.md).
 

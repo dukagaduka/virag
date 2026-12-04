@@ -235,9 +235,10 @@ which has to cover the upstream's longest silence.
 
 The tiler is as essential as the VLM: its `check_connection` hits `/readyz`, so a tiler
 that is down — or still revising its own corpus — refuses virag's startup (the
-container restarts until the tiler is ready). `/ready` reports `503` until every
-client and the Coordinator are attached to `app.state`; `/health` is a bare liveness
-probe (the `HEALTHCHECK`).
+container restarts until the tiler is ready). Once a process serves, `/ready` asks its
+backends on demand (`Readiness`, `readiness.py`): `200` while Qdrant, the tiler, the
+retriever and the VLM answer, `503` otherwise, the answer kept for 5 s; `/health` is a
+bare liveness probe (the `HEALTHCHECK`).
 
 Shutdown runs the same stack in reverse: the periodic reconcile and this process's
 revision job are cancelled (the job publishes `failed: cancelled (shutdown)` and
@@ -508,6 +509,7 @@ virag/
   binding.py         # Binding: the collection ↔ the tiler's volume, its render_version, the retriever's signature
   coordination.py    # Coordinator: leases, documents being enrolled or held by a reconcile pass, drain, the revision job, the reconcile lead
   enroll.py          # Enroller: the writer of points — the tile stream of an ingest → a document's points; the bulk writer of a reconcile pass
+  readiness.py       # Readiness: what the backends answer right now, for /ready
   reconcile.py       # Reconciler: one pass makes a collection hold exactly what the tiler holds — the periodic pass, a revision's build, the pass after an alias move
   revision.py        # RevisionManager: background revision / rollback job — a build filled by reconcile passes, the alias move, the pass after it
   rag.py             # Rag: the tiles a question is answered from — RagConfig (the `rag` field), retrieval, integrity check, rerank, injection, sources

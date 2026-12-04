@@ -280,6 +280,9 @@ class _Service(HttpService):
     async def check_connection(self) -> None:
         pass
 
+    async def ping(self) -> None:
+        pass
+
 
 @pytest.mark.parametrize("named, passed_on", [("30", "30"), ("0", "1"), ("100000", "300"), (None, "5"), ("soon", "5")])
 def test_an_upstream_that_says_how_long_it_is_away_is_passed_on(named, passed_on):

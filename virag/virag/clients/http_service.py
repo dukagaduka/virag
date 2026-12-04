@@ -119,6 +119,13 @@ class HttpService(ABC):
         """Verify the upstream is reachable and usable; raise ApiError otherwise."""
 
 
+    @abstractmethod
+    async def ping(self) -> None:
+        """The cheapest call that proves the upstream is there and takes this process's
+        requests; raise ApiError otherwise. One attempt, no replay: the readiness probe
+        asks often, and an upstream that is away must not be asked four times as often."""
+
+
     async def close(self) -> None:
         await self.http.aclose()
 
@@ -476,6 +483,10 @@ class OpenAIService(HttpService):
     def image_part(b64: str, image_mime: str = "image/jpeg") -> dict:
         """An image as a part of a chat message's content: a base64 data URL."""
         return {"type": "image_url", "image_url": {"url": f"data:{image_mime};base64,{b64}"}}
+
+
+    async def ping(self) -> None:
+        await self._request("GET", self.models_route, action="the ping", retry=False)
 
 
     async def check_connection(self) -> None:

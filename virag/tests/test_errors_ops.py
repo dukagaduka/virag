@@ -77,22 +77,3 @@ def test_health_always_ok(make_client):
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json() == {"status": "ok"}
-
-
-def test_ready_503_when_backends_missing(make_client):
-    client = make_client()                       # only settings set; no backend clients
-    r = client.get("/ready")
-    assert r.status_code == 503
-    body = r.json()
-    assert body["status"] == "not ready"
-    assert set(body["missing"]) == {"store", "coordinator", "retriever", "tiler", "vlm"}
-
-
-def test_ready_200_when_all_present(make_client):
-    from conftest import FakeRetriever, FakeStore, FakeTiler, FakeVLM
-
-    client = make_client(store=FakeStore(), retriever=FakeRetriever(),
-                         tiler=FakeTiler(), vlm=FakeVLM())
-    r = client.get("/ready")
-    assert r.status_code == 200
-    assert r.json() == {"status": "ready"}

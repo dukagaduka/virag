@@ -21,6 +21,7 @@ from virag.coordination import Coordinator
 from virag.enroll import Enroller
 from virag.middleware import Admission, RequestMetrics
 from virag.rag import Rag
+from virag.readiness import Readiness
 from virag.reconcile import Reconciler
 from virag.request_id import RequestId, RequestIdLog
 from virag.revision import RevisionManager
@@ -213,6 +214,7 @@ async def lifespan(app: FastAPI):
         app.state.store = store
         app.state.coordinator = coordinator
         app.state.binding = binding
+        app.state.readiness = Readiness(store, valkey, tiler, retriever, vlm, reranker, binding)
         app.state.enroller = enroller
         app.state.rag = rag
         app.state.retriever = retriever

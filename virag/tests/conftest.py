@@ -113,6 +113,13 @@ class FakeBinding:
         return metadata.get("retriever_signature") in (None, self.signature)
 
 
+class FakeReadiness:
+    """Every backend answers."""
+
+    async def report(self) -> dict:
+        return {"status": "ready", "backends": {}, "collection": "ok"}
+
+
 class FakeReranker:
     """Scores the i-th image of a call with `scores[i]`; `error` makes every call fail."""
 
@@ -550,6 +557,7 @@ def build_app(*, settings=None, store=None, coordinator=None, retriever=None, re
 
     settings = app.state.settings = settings if settings is not None else make_settings()
     app.state.binding = binding if binding is not None else FakeBinding()
+    app.state.readiness = FakeReadiness()
     app.state.rag = Rag(
         store, tiler, retriever, reranker,
         settings.rag_settings, settings.retriever_settings, settings.reranker_settings,

@@ -71,6 +71,12 @@ class ValkeyStore:
 
 
     @_unavailable_as_503
+    async def ping(self) -> None:
+        """Valkey answers: asked by the readiness probe."""
+        await self.redis.ping()
+
+
+    @_unavailable_as_503
     async def check_connection(self) -> None:
         """Reachable, the password in VALKEY_URL accepted, and new enough for the
         conditional commands."""

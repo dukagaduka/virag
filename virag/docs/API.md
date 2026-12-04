@@ -293,7 +293,7 @@ upstream lists no such entry or does not answer, a minimal
 | Endpoint | Purpose |
 |---|---|
 | `GET /health` | Liveness — always `{"status":"ok"}`, touches nothing; the container `HEALTHCHECK`. |
-| `GET /ready` | Readiness — `200 {"status":"ready"}` once all backends are wired; `503 {"status":"not ready","missing":[…]}` otherwise. |
+| `GET /ready` | Readiness, asked of the backends right now: `200` while Qdrant, the tiler, the retriever and the VLM answer, `503` otherwise. Either way the body is `{"status": "ready" \| "not ready", "backends": {"qdrant": …, "tiler": …, "retriever": …, "vlm": …, "valkey": …, "reranker": …}, "collection": "ok" \| "RETRIEVER_MISMATCH"}` — a backend's state is `ok`, `unreachable`, `no answer`, `answers <status>` or `failing`; the reranker may be `off` or `resting`. Valkey, the reranker and `collection` are told and do not decide. The backends are asked at most once in 5 s, whoever probes. |
 | `GET /metrics` | Prometheus metrics of this process (text exposition); the list is in [DEPLOYMENT.md](DEPLOYMENT.md). |
 
 ---

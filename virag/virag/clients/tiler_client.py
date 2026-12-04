@@ -185,6 +185,11 @@ class TilerClient(HttpService):
         return (e.details or {}).get("upstream_status") == 404
 
 
+    async def ping(self) -> None:
+        # /readyz: a tiler revising its corpus is away too — its data routes answer 503.
+        await self._request("GET", self.readyz_route, action="the ping", retry=False)
+
+
     async def check_connection(self) -> None:
         # /readyz: a tiler still revising its corpus is no tiler yet — virag refuses to start.
         await self._request("GET", self.readyz_route, action="the check")
