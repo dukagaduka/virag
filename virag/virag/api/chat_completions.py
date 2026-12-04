@@ -37,6 +37,9 @@ async def chat_completions(request: Request):
 
     sources = None
     if rag_config is not None:
+        # The query's vector must compare with the stored ones.
+        await request.app.state.binding.require_retriever()
+
         sources = await rag.augment(body.get("messages", []), rag_config)
 
     vlm = request.app.state.vlm

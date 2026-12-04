@@ -12,6 +12,7 @@ from virag.errors import ApiError
 from virag.settings import EnrollSettings
 
 from conftest import (
+    FakeBinding,
     FakeRetriever,
     FakeStore,
     FakeTiler,
@@ -276,6 +277,17 @@ def test_enroll_without_valkey_is_503_and_keeps_existing_points(make_client):
 # ---------------------------------------------------------------------------
 # one enroll of a document at a time
 # ---------------------------------------------------------------------------
+
+def test_enroll_into_a_collection_another_retriever_built_is_409_and_sends_nothing(make_client):
+    store, retriever = FakeStore(), FakeRetriever()
+    tiler = FakeTiler(result=sample_tile_result("doc-a", n_tiles=2))
+    client = make_client(store=store, retriever=retriever, tiler=tiler, binding=FakeBinding(fits=False))
+
+    r = _enroll(client)
+
+    assert r.status_code == 409 and r.json()["error"]["code"] == "RETRIEVER_MISMATCH"
+    assert tiler.uploads == [] and retriever.image_calls == [] and store.upserts == []
+
 
 def test_enroll_of_a_document_being_enrolled_is_409(make_client):
     client, store, _, tiler = _client(make_client)

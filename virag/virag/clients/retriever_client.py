@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import logging
 from contextlib import nullcontext
+from pathlib import Path
 
 import httpx2
 
@@ -35,6 +37,13 @@ class RetrieverClient(OpenAIService):
     # the transport, since splitting would multiply load on an already struggling upstream.
     # A single item rejected so is the caller's to change: 422, not "come back later".
     SPLIT_STATUSES = frozenset({400, 413, 422})
+
+    # What the signature is taken from: a page of a document, as the tiler renders a
+    # tile, and a question about it. Fixed for good: another probe gives another
+    # signature, and every collection bound to the old one would read as another
+    # retriever's.
+    SIGNATURE_IMAGE = base64.b64encode(Path(__file__).with_name("retriever_probe.jpg").read_bytes()).decode("ascii")
+    SIGNATURE_TEXT = "Как изменилось число документов в корпусе за третий квартал и когда закончится место в хранилище?"
 
 
     def __init__(
@@ -162,6 +171,18 @@ class RetrieverClient(OpenAIService):
         vectors = self._json(response, action="the check", parse=self._vectors)
 
         return vectors if len(vectors) == len(units) else None
+
+
+    async def signature(self) -> dict[str, list[float]]:
+        """What this retriever makes of a fixed page and of a fixed question: its
+        signature. The name of a served model is whatever the server was started with;
+        the vectors are what the model does — another model, another image size or
+        pooling, another prompt give other vectors. Two calls to one retriever agree
+        closely, not exactly (the upstream batches a request with whatever else arrives):
+        signatures are compared by distance (`Binding`)."""
+        texts, images = await gather([self.embed_texts([self.SIGNATURE_TEXT]), self.embed_images([self.SIGNATURE_IMAGE])])
+
+        return {"text": texts[0], "image": images[0]}
 
 
     async def embed_texts(

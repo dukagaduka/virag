@@ -17,15 +17,16 @@ from virag.settings import EnrollSettings, ReconcileSettings, RevisionSettings
 
 from fastapi.testclient import TestClient
 
-from conftest import FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, build_app, lease_key, make_coordinator
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, build_app, lease_key, make_coordinator
 
 
-def _manager(store, tiler, coordinator=None):
+def _manager(store, tiler, coordinator=None, binding=None):
     coordinator = coordinator if coordinator is not None else make_coordinator(store)
+    binding = binding if binding is not None else FakeBinding()
     enroller = Enroller(store, coordinator, tiler, FakeRetriever(), EnrollSettings(batch_size=4))
-    reconciler = Reconciler(store, coordinator, tiler, enroller, ReconcileSettings(self_heal=True, interval_sec=0))
+    reconciler = Reconciler(store, coordinator, tiler, enroller, binding, ReconcileSettings(self_heal=True, interval_sec=0))
 
-    return RevisionManager(store, coordinator, tiler, enroller, reconciler, RevisionSettings(revision_drain_timeout_sec=5))
+    return RevisionManager(store, coordinator, tiler, enroller, reconciler, binding, RevisionSettings(revision_drain_timeout_sec=5))
 
 
 def _run_job(manager, start) -> dict:
@@ -62,7 +63,10 @@ def test_revision_builds_swaps_and_syncs_journal():
     assert status["synced"] == 1
     assert store.swapped_to == "c__v2"
     assert store.previous_name == "c__v1"                               # retained for rollback
-    assert store.metadata == {"tiler_volume_id": "vol-test", "render_version": "rv-test"}   # bound to the tiler's
+    assert store.metadata == {                                          # bound to the tiler's render and to this retriever
+        "tiler_volume_id": "vol-test", "render_version": "rv-test",
+        "retriever_signature": "sig-1", "retriever_model": "retriever-model",
+    }
     assert all(u["collection"] == "c__v2" for u in store.upserts)
     assert ("fresh", "c__v2") in zip(store.deletes, store.delete_collections)   # re-synced after swap
     assert {doc_id for doc_id, _ in tiler.metadata_patches} == {"fresh"}   # enrolled again, by the Enroller
@@ -280,6 +284,35 @@ def test_rollback_is_refused_across_render_versions():
 
     assert exc.value.status_code == 409 and "render_version" in exc.value.message
     assert manager._task is None
+
+
+def test_rollback_is_refused_to_a_collection_another_retriever_built():
+    store, tiler = FakeStore(), FakeTiler()
+    store.physical_name, store.previous_name = "c__v2", "c__v1"
+    store.collection_metadata = {"c__v1": {"render_version": "rv-test", "retriever_signature": "sig-of-the-old-model"}}
+    manager = _manager(store, tiler)
+
+    with pytest.raises(ApiError) as exc:
+        asyncio.run(manager.start_rollback())
+
+    assert exc.value.status_code == 409 and "another retriever" in exc.value.message
+    assert manager._task is None
+
+
+def test_a_revision_replaces_a_collection_another_retriever_built():
+    """The remedy for RETRIEVER_MISMATCH: the build is this retriever's, whatever the
+    collection it replaces was."""
+    store, tiler = FakeStore(), FakeTiler()
+    store.metadata = {"tiler_volume_id": "vol-test", "render_version": "rv-test", "retriever_signature": "sig-of-the-old-model"}
+    tiler.stored = [_doc("a", 1)]
+    binding = FakeBinding(fits=False)
+    manager = _manager(store, tiler, binding=binding)
+
+    status = _run_job(manager, manager.start)
+
+    assert status["state"] == "succeeded" and store.swapped_to == "c__v2"
+    assert store.metadata["retriever_signature"] == "sig-1"
+    assert binding.fits(store.metadata)
 
 
 def test_rollback_resyncs_docs_enrolled_since_retirement():

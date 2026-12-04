@@ -22,6 +22,7 @@ from virag.revision import RevisionManager
 from virag.settings import EnrollSettings, ReconcileSettings, RerankerSettings, RevisionSettings
 
 from conftest import (
+    FakeBinding,
     FakeReranker,
     FakeRetriever,
     FakeStore,
@@ -391,7 +392,7 @@ def test_a_document_held_by_another_enroll_is_counted_apart(make_client):
 def _parts(store, tiler, coordinator=None):
     coordinator = coordinator if coordinator is not None else make_coordinator(store)
     enroller = Enroller(store, coordinator, tiler, FakeRetriever(), EnrollSettings(batch_size=4))
-    reconciler = Reconciler(store, coordinator, tiler, enroller, ReconcileSettings(self_heal=True, interval_sec=0))
+    reconciler = Reconciler(store, coordinator, tiler, enroller, FakeBinding(), ReconcileSettings(self_heal=True, interval_sec=0))
 
     return coordinator, enroller, reconciler
 
@@ -433,7 +434,7 @@ def test_a_revision_job_is_counted_by_its_outcome():
     store.metadata = {"tiler_volume_id": "vol-test", "render_version": "rv-old"}
     tiler.stored = [tiler_doc("a", 2), tiler_doc("b", 1, complete=False)]
     coordinator, enroller, reconciler = _parts(store, tiler)
-    manager = RevisionManager(store, coordinator, tiler, enroller, reconciler, RevisionSettings(revision_drain_timeout_sec=5))
+    manager = RevisionManager(store, coordinator, tiler, enroller, reconciler, FakeBinding(), RevisionSettings(revision_drain_timeout_sec=5))
 
     running = []
 

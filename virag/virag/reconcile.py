@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 
 from virag import metrics
+from virag.binding import Binding
 from virag.clients.qdrant_store import QdrantStore
 from virag.clients.tiler_client import TilerClient
 from virag.coordination import Coordinator, EnrollInProgress
@@ -41,6 +42,7 @@ class Reconciler:
         coordinator: Coordinator,
         tiler: TilerClient,
         enroller: Enroller,
+        binding: Binding,
         reconcile_settings: ReconcileSettings,
     ):
 
@@ -48,6 +50,7 @@ class Reconciler:
         self.coordinator = coordinator
         self.tiler       = tiler
         self.enroller    = enroller
+        self.binding     = binding
 
         self.self_heal = reconcile_settings.self_heal
 
@@ -65,6 +68,13 @@ class Reconciler:
 
         with metrics.RECONCILE_SECONDS.time():
             await self.enforce_subset()
+
+            # Finishing an enroll embeds: never into a collection another retriever built.
+            if not self.binding.retriever_fits:
+                log.error("reconcile: abandoned enrolls are left alone: the collection is another retriever's (POST /revision)")
+
+                return
+
             await self.finish_abandoned()
 
 

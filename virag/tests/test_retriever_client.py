@@ -327,3 +327,40 @@ def test_bulk_rides_out_a_stalled_upstream_queries_do_not():
     _mock(query, stall_once())
     with pytest.raises(ApiError, match="Timed out"):
         _run(query.embed_texts(["a"]))
+
+
+# ---------------------------------------------------------------------------
+# the signature
+# ---------------------------------------------------------------------------
+def test_signature_is_the_vectors_of_the_fixed_question_and_the_fixed_page():
+    retriever = _retriever()
+
+    def handle(req, n):
+        body = json.loads(req.content)
+        vector = [1.0, 0.0, 0.0] if "input" in body else [0.0, 1.0, 0.0]
+
+        return httpx2.Response(200, json={"data": [{"index": 0, "embedding": vector}]})
+
+    seen = _mock(retriever, handle)
+
+    assert _run(retriever.signature()) == {"text": [1.0, 0.0, 0.0], "image": [0.0, 1.0, 0.0]}
+
+    bodies = [json.loads(req.content) for req in seen]
+    text = next(body for body in bodies if "input" in body)
+    image = next(body for body in bodies if "messages" in body)
+
+    assert text["input"] == [RetrieverClient.SIGNATURE_TEXT]
+    assert image["messages"][0]["content"][0]["image_url"]["url"] == f"data:image/jpeg;base64,{RetrieverClient.SIGNATURE_IMAGE}"
+    assert "priority" not in text and "priority" not in image          # not bulk: asked as a chat asks
+
+
+def test_the_probe_page_is_a_real_tile():
+    """A JPEG of a tile's size ships with the package: what the signature is taken from
+    must never change, or every bound collection reads as another retriever's."""
+    import base64, hashlib
+
+    tile = base64.b64decode(RetrieverClient.SIGNATURE_IMAGE)
+
+    assert tile[:3] == b"\xff\xd8\xff" and len(tile) > 50_000
+    assert hashlib.sha256(tile).hexdigest() == "182ca0ae56541980668f3eea05ab54e7e075827f9fce21349b60343b32e35565"
+    assert hashlib.sha256(RetrieverClient.SIGNATURE_TEXT.encode()).hexdigest() == "48ad4f806ee83211cd2d99edafd1c153a514e7b72ad49dbbf088b75ce7f38f1b"

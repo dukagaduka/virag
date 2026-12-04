@@ -57,6 +57,9 @@ async def enroll(request: Request, allow_missing_name: bool = False):
     enroller = request.app.state.enroller
     tiler = request.app.state.tiler
 
+    # Before a byte of the document goes anywhere: its vectors must fit the collection's.
+    await request.app.state.binding.require_retriever()
+
     upload = EnrollUpload(request, allow_missing_name=allow_missing_name)
     log.info("enroll request: %s bytes", request.headers.get("content-length", "?"))
 

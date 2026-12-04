@@ -9,15 +9,16 @@ from virag.errors import ApiError
 from virag.reconcile import Reconciler
 from virag.settings import EnrollSettings, ReconcileSettings
 
-from conftest import FakeRetriever, FakeStore, FakeTiler, point_id, tiler_doc as _doc, lease_key, make_coordinator
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, point_id, tiler_doc as _doc, lease_key, make_coordinator
 
 
-def _reconcile(store, tiler, coordinator=None, *, self_heal=True, retriever=None):
+def _reconcile(store, tiler, coordinator=None, *, self_heal=True, retriever=None, binding=None):
     """One reconcile pass, as the coroutine to run."""
     coordinator = coordinator if coordinator is not None else make_coordinator(store)
+    binding = binding if binding is not None else FakeBinding()
     enroller = Enroller(store, coordinator, tiler, retriever or FakeRetriever(), EnrollSettings(batch_size=16))
 
-    return Reconciler(store, coordinator, tiler, enroller, ReconcileSettings(self_heal=self_heal, interval_sec=0)).run()
+    return Reconciler(store, coordinator, tiler, enroller, binding, ReconcileSettings(self_heal=self_heal, interval_sec=0)).run()
 
 
 def _enrolled_docs(store) -> list[str]:
@@ -146,6 +147,20 @@ def test_a_document_taken_after_reconcile_looked_is_left_alone(monkeypatch):
     asyncio.run(_reconcile(store, tiler, coordinator))
 
     assert store.deletes == [] and store.upserts == [] and tiler.metadata_patches == []
+
+
+def test_nothing_is_embedded_into_a_collection_another_retriever_built(caplog):
+    """Finishing an abandoned enroll would put this retriever's vectors next to the
+    other's; what the tiler no longer holds is still cleaned out."""
+    store, tiler = FakeStore(), FakeTiler()
+    store._doc_ids = {"dangling"}
+    tiler.pending = [_doc("abandoned", 1, enrolled_at=0)]
+
+    asyncio.run(_reconcile(store, tiler, binding=FakeBinding(fits=False)))
+
+    assert store.deletes == ["dangling"]
+    assert store.upserts == [] and tiler.doc_stream_calls == []
+    assert any("another retriever" in record.message for record in caplog.records)
 
 
 def test_a_document_of_a_dead_process_is_abandoned():

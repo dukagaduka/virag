@@ -16,7 +16,7 @@ from virag.clients.retriever_client import RetrieverClient
 from virag.clients.tiler_client import TilerClient
 from virag.clients.valkey_store import ValkeyStore
 from virag.clients.vlm_client import VLMClient
-from virag.binding import enforce_binding
+from virag.binding import Binding
 from virag.coordination import Coordinator
 from virag.enroll import Enroller
 from virag.middleware import Admission, RequestMetrics
@@ -160,8 +160,10 @@ async def lifespan(app: FastAPI):
         await _require_dependency("valkey", valkey.check_connection())
         await _check_reranker(reranker, settings)
 
-        # Refuse a collection embedded from another tiler volume; bind a fresh one.
-        render_version = await enforce_binding(store, tiler)
+        # Refuse a collection embedded from another tiler volume; bind a fresh one; find
+        # out whether the collection is this retriever's.
+        binding = Binding(store, tiler, retriever, signature_threshold=settings.retriever_settings.signature_threshold)
+        render_version = await binding.enforce()
 
         # This process's lease: everything it holds cluster-wide hangs on it. The
         # heartbeat is cancelled after the jobs below, and the lease handed back last.
@@ -173,9 +175,9 @@ async def lifespan(app: FastAPI):
         stack.push_async_callback(cancel, heartbeat_task)
 
         enroller = Enroller(store, coordinator, tiler, retriever, settings.enroll_settings)
-        reconciler = Reconciler(store, coordinator, tiler, enroller, settings.reconcile_settings)
+        reconciler = Reconciler(store, coordinator, tiler, enroller, binding, settings.reconcile_settings)
 
-        revision = RevisionManager(store, coordinator, tiler, enroller, reconciler, settings.revision_settings)
+        revision = RevisionManager(store, coordinator, tiler, enroller, reconciler, binding, settings.revision_settings)
 
         rag = Rag(
             store,
@@ -212,6 +214,7 @@ async def lifespan(app: FastAPI):
         app.state.settings = settings
         app.state.store = store
         app.state.coordinator = coordinator
+        app.state.binding = binding
         app.state.enroller = enroller
         app.state.rag = rag
         app.state.retriever = retriever

@@ -259,5 +259,22 @@ A virag left running across the tiler's redeploy behaves the same: chat answers
 `RENDER_VERSION_MISMATCH` once the tiler serves the new render, until `POST /revision`.
 The downtime is the tiler's re-render plus virag's re-embed. A rollback to the
 pre-upgrade collection is only accepted once the tiler is rolled back too
-(`render_version` must match). Changing the retriever model is a different case: there
-`POST /revision` runs with no downtime, the old collection serving until the swap.
+(`render_version` must match).
+
+## Changing the retriever model
+
+The collection remembers the retriever that embedded it by its signature — the vectors
+it gives for a fixed page and a fixed question — not by its name (see
+[CONFIG.md](CONFIG.md), `RETRIEVER_SIGNATURE_THRESHOLD`):
+
+1. Point `RETRIEVER_*` at the new model and restart **every** virag process. Each starts
+   and logs that the collection was built by another retriever; `/enroll` and a chat
+   with RAG answer `409 RETRIEVER_MISMATCH`, a chat without RAG goes on.
+2. `POST /revision` on any of them: the whole corpus is embedded by the new model into a
+   fresh collection, which carries the new signature. Follow it with `GET /revision`.
+3. After the swap every process goes on by itself, on its next request.
+
+The downtime, for RAG and enrolls only, is the re-embed. A process left running with
+the old configuration would go on searching the new collection with the old model's
+vectors — it checks the signature when it starts — so none may be left. A rollback is
+accepted only with the retriever the previous collection was built by.

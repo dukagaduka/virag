@@ -193,7 +193,8 @@ curl -s -X POST localhost:8080/enroll \
 ## `POST /revision`
 
 Re-embed the **whole corpus** into a fresh vector collection and swap it in. Use it
-after a retriever-model change, with no downtime, and after a tiler render change: until
+after a retriever-model change — until then `/enroll` and a chat with RAG answer
+`409 RETRIEVER_MISMATCH`, a chat without RAG goes on — and after a tiler render change: until
 then chat answers `409 RENDER_VERSION_MISMATCH`. With `VIRAG_REVISION_ON_RENDER_MISMATCH=true`
 virag starts it by itself when it starts against a collection embedded from another
 `render_version` than the tiler's (default `false`: the mismatch is only logged). It is
@@ -264,8 +265,10 @@ one once the enrolls still writing into it are done, and re-sync the documents e
 since the swap. Background, like `/revision`
 (`202`; `409` while a job runs or when there is no previous collection). Revert the
 retriever configuration first — the old collection holds the old model's vectors (a
-vector-size mismatch is refused). A collection embedded from another `render_version`
-than the tiler renders now is refused too: chat would answer `RENDER_VERSION_MISMATCH`.
+vector-size mismatch is refused), and a rollback to a collection built by another
+retriever than the one configured now is refused by its signature. A collection embedded
+from another `render_version` than the tiler renders now is refused too: chat would
+answer `RENDER_VERSION_MISMATCH`.
 
 ---
 
@@ -302,6 +305,7 @@ Every error uses one shape:
 | `401` | `UNAUTHORIZED` | Missing or wrong `VIRAG_API_KEY` / `VIRAG_ADMIN_API_KEY` (with `WWW-Authenticate: Bearer`). |
 | `403` | `FORBIDDEN` | The user key on an admin route (`/enroll`, `/revision*`). |
 | `409` | `RENDER_VERSION_MISMATCH` | A retrieved tile is rendered by another `render_version` than it was embedded from — rebuild with `POST /revision`. |
+| `409` | `RETRIEVER_MISMATCH` | `/enroll`, or a chat with RAG, while the collection was built by another retriever than the one configured now (`details`: how far apart their signatures are) — rebuild with `POST /revision`. |
 | `409` | `ENROLL_IN_PROGRESS` | `/enroll` of a document another request is enrolling right now (`details.doc_id`); retry once it is done. |
 | `422` | `UNPROCESSABLE` | Bad request body/JSON, invalid `rag` field, RAG on with no query text, bad `metadata`; a question or a tile the retriever will not take (too long for the model, say) — its own words are in the message. The same request would fail the same way. |
 | `502` | `UPSTREAM_FAILURE` | A backend refuses what virag sent it (a wrong key, model or route — `details.upstream_status` is its 4xx), the VLM could not be reached, or the tiler failed a stream it had begun. Waiting does not help: it is the deployment's to fix. |

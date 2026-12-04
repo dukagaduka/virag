@@ -48,6 +48,7 @@ def test_defaults(monkeypatch):
     assert s.qdrant_settings.api_key == ""
     assert s.retriever_settings.top_k == 5
     assert s.retriever_settings.threshold is None
+    assert s.retriever_settings.signature_threshold == 0.01
     assert s.rag_settings.framing_text == _DEFAULT_FRAMING_TEXT
     assert s.qdrant_settings.vector_size == 768
     assert s.qdrant_settings.distance_type == Distance.COSINE
@@ -69,6 +70,18 @@ def test_top_k_must_be_positive(monkeypatch):
     monkeypatch.setenv("RETRIEVER_TOP_K", "0")
 
     with pytest.raises(SettingsError, match="RETRIEVER_TOP_K"):
+        Settings.from_env()
+
+
+def test_signature_threshold_is_a_cosine_distance(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("RETRIEVER_SIGNATURE_THRESHOLD", "0.03")
+
+    assert Settings.from_env().retriever_settings.signature_threshold == 0.03
+
+    monkeypatch.setenv("RETRIEVER_SIGNATURE_THRESHOLD", "0")
+
+    with pytest.raises(SettingsError, match="RETRIEVER_SIGNATURE_THRESHOLD"):
         Settings.from_env()
 
 

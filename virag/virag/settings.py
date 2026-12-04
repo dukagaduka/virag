@@ -133,6 +133,7 @@ class RetrieverSettings(UpstreamSettings):
     top_k: int = Field(5, ge=1)                 # candidates per RAG query
     max_top_k: int = Field(50, ge=1)            # the most a request's `rag.top_k` may ask for
     threshold: float | None = None              # min Qdrant score of a candidate; unset = no threshold
+    signature_threshold: float = Field(0.01, gt=0, le=2)  # signatures farther apart (cosine distance) are two retrievers
 
 
     @model_validator(mode="after")

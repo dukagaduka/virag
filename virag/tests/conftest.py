@@ -69,6 +69,9 @@ class FakeRetriever:
         self.dim = dim
         self.text_calls: list[list[str]] = []
         self.image_calls: list[list[str]] = []
+        self.model_name = "retriever-model"
+        self.signature_text = [1.0, 0.0, 0.0, 0.0]            # what `signature` answers; a test turns them
+        self.signature_image = [0.0, 1.0, 0.0, 0.0]
 
     async def embed_texts(self, texts, *, bulk=False):
         self.text_calls.append(list(texts))
@@ -77,6 +80,30 @@ class FakeRetriever:
     async def embed_images(self, images, *, bulk=False):
         self.image_calls.append(list(images))
         return [[0.5] * self.dim for _ in images]
+
+    async def signature(self):
+        return {"text": self.signature_text, "image": self.signature_image}
+
+
+class FakeBinding:
+    """A binding whose collection is this retriever's unless told otherwise: `fits` is
+    what `require_retriever` and the reconciler go by, `signature` what a build is stamped with."""
+
+    RETRIEVER_MISMATCH = "RETRIEVER_MISMATCH"
+
+    def __init__(self, fits: bool = True, signature: str = "sig-1"):
+        self.retriever_fits = fits
+        self.signature = signature
+
+    async def require_retriever(self) -> None:
+        if not self.retriever_fits:
+            raise ApiError(status_code=409, message="the collection was built by another retriever", code=self.RETRIEVER_MISMATCH)
+
+    def stamp(self) -> dict:
+        return {"retriever_signature": self.signature, "retriever_model": "retriever-model"}
+
+    def fits(self, metadata: dict) -> bool:
+        return metadata.get("retriever_signature") in (None, self.signature)
 
 
 class FakeReranker:
@@ -525,15 +552,18 @@ def make_store(settings: Settings | None = None):
     return QdrantStore.from_settings(settings.qdrant_settings, settings.http_settings)
 
 
-def build_app(*, settings=None, store=None, coordinator=None, retriever=None, reranker=None, tiler=None, vlm=None) -> FastAPI:
+def build_app(*, settings=None, store=None, coordinator=None, retriever=None, reranker=None, tiler=None, vlm=None,
+              binding=None) -> FastAPI:
     """The same routers as create_app(), but no lifespan — state is injected. A store
-    without a coordinator gets one of its own; no reranker means it is off."""
+    without a coordinator gets one of its own; no reranker means it is off; without a
+    binding the collection is this retriever's."""
     app = FastAPI()
     install_error_handlers(app)
     install_middleware(app)
     include_routers(app)
 
     settings = app.state.settings = settings if settings is not None else make_settings()
+    app.state.binding = binding if binding is not None else FakeBinding()
     app.state.rag = Rag(
         store, tiler, retriever, reranker,
         settings.rag_settings, settings.retriever_settings, settings.reranker_settings,

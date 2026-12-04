@@ -8,7 +8,7 @@ import pytest
 
 from virag.errors import ApiError, bad_gateway, unprocessable
 
-from conftest import FakeRetriever, FakeStore, FakeTiler, FakeVLM, hit_for
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, FakeVLM, hit_for
 
 
 def _rag_store():
@@ -26,6 +26,21 @@ def test_passthrough_without_rag(make_client):
     # forwarded untouched, no retrieval happened
     assert vlm.complete_bodies[0]["messages"] == body["messages"]
     assert "sources" not in r.json()
+
+
+def test_rag_over_a_collection_another_retriever_built_is_409(make_client):
+    """The query's vector would not compare with the stored ones: no search, no answer
+    from whatever it would find. A chat without RAG does not touch the collection."""
+    vlm, retriever, store = FakeVLM(), FakeRetriever(), _rag_store()
+    client = make_client(vlm=vlm, store=store, retriever=retriever, tiler=FakeTiler(), binding=FakeBinding(fits=False))
+    question = {"model": "m", "messages": [{"role": "user", "content": "what is revenue"}]}
+
+    r = client.post("/v1/chat/completions", json={**question, "rag": True})
+
+    assert r.status_code == 409 and r.json()["error"]["code"] == "RETRIEVER_MISMATCH"
+    assert retriever.text_calls == [] and store.queries == [] and vlm.complete_bodies == []
+
+    assert client.post("/v1/chat/completions", json=question).status_code == 200
 
 
 def test_rag_injects_tiles(make_client):

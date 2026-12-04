@@ -202,10 +202,28 @@ which has to cover the upstream's longest silence.
   them, so a failed check aborts startup. The retriever's vector size must also equal
   `QDRANT_VECTOR_SIZE` (`QdrantStore.check_vector_size`). Two processes starting on one empty Qdrant both try to create
   `<name>__v1`; the one that loses adopts the other's.
-- **Binding** (`enforce_binding`) — see [SECURITY.md](SECURITY.md): the Qdrant
+- **Binding** (`Binding.enforce`) — see [SECURITY.md](SECURITY.md): the Qdrant
   collection must have been embedded from the tiler's volume (its `volume_id`), or
   startup fails. A fresh collection is bound on first run (`tiler_volume_id` + the
   tiler's `render_version`).
+- **The retriever's signature** (`Binding`, same check). A collection also remembers the
+  retriever that embedded it — not by its name, which is whatever the server was
+  started with, but by what it does: the vectors it gives for a fixed page of a
+  document and a fixed question (`RetrieverClient.signature`; the page ships with the
+  package, `clients/retriever_probe.jpg`). They are kept in the collection's metadata
+  (`retriever_signature`, with `retriever_model` for the messages). At startup the
+  retriever is asked for its signature again and the two are compared by cosine
+  distance — never for equality: one retriever's vectors move a little from call to
+  call, because the upstream batches a request with whatever else arrives (measured on
+  one model behind vLLM: up to 0.002 for a page, 0.0001 for a text). Within
+  `RETRIEVER_SIGNATURE_THRESHOLD` (0.01) it is the same retriever. Farther, it is
+  another one — another model, another image size or pooling, another prompt — and its
+  vectors do not compare with the stored ones: startup goes on and logs it, `/enroll`
+  and a chat with RAG answer `409 RETRIEVER_MISMATCH`, reconcile finishes no abandoned
+  enroll, a rollback to such a collection is refused. `POST /revision` is the remedy:
+  the build is stamped with the signature of the retriever that made it. A process
+  that was refusing looks at the collection again on every refused request, so it goes
+  on by itself once the collection is rebuilt, here or in another process.
 - **Metadata-schema guard** (`TilerClient.check_schema`, part of the tiler's
   dependency check) — reconcile searches the tiler's indexed metadata, so the tiler
   must declare the two fields virag depends on: `name` (text), `virag_enrolled_at`
@@ -479,7 +497,7 @@ and until then that document cannot be enrolled again — the tiler answers
 virag/
   main.py            # app, lifespan (clients, dependency checks, binding, lease, reconcile, render_version check), router order
   settings.py        # pydantic-settings sections: every env var, its default and bounds
-  binding.py         # the collection ↔ tiler volume binding
+  binding.py         # Binding: the collection ↔ the tiler's volume, its render_version, the retriever's signature
   coordination.py    # Coordinator: leases, documents being enrolled + journal, drain, the revision job, the reconcile lead
   enroll.py          # Enroller: the one writer of points — a tile stream of the tiler (an ingest, or a stored doc) → a document's points; the flat re-embed of a revision's build
   reconcile.py       # Reconciler: Qdrant ⊆ Tiler self-repair (startup + periodic) — the invariant, abandoned enrolls

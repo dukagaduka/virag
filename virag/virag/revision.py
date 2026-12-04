@@ -36,11 +36,16 @@ swap if the tiler's render_version changed meanwhile. It is how virag follows a 
 tiler render (by POST /revision, or at startup with VIRAG_REVISION_ON_RENDER_MISMATCH)
 and how a new retriever model is rolled out.
 
+A collection is bound as well to the retriever that embedded it, by its signature
+(`Binding`): a revision is how a collection another retriever built is replaced — the
+build carries the signature of the retriever that made it — and so how a new retriever
+model is rolled out.
+
 A rollback repoints the alias to the retained collection, waits for the enrolls in
 flight (they may be writing into the abandoned one), drops it and syncs the docs
 enrolled since the retained one was retired;
 it is refused when that collection was embedded from another render_version than the
-tiler's.
+tiler's, or by another retriever than the one configured now.
 """
 
 from __future__ import annotations
@@ -50,6 +55,7 @@ import logging
 import time
 
 from virag import metrics
+from virag.binding import Binding
 from virag.clients.qdrant_store import QdrantStore
 from virag.clients.tiler_client import TilerClient
 from virag.coordination import Coordinator, EnrollInProgress
@@ -75,6 +81,7 @@ class RevisionManager:
         tiler: TilerClient,
         enroller: Enroller,
         reconciler: Reconciler,
+        binding: Binding,
         revision_settings: RevisionSettings,
     ):
 
@@ -83,6 +90,7 @@ class RevisionManager:
         self.tiler       = tiler
         self.enroller    = enroller
         self.reconciler  = reconciler
+        self.binding     = binding
 
         self.drain_timeout = revision_settings.revision_drain_timeout_sec
 
@@ -119,7 +127,8 @@ class RevisionManager:
 
     async def start_rollback(self) -> dict:
         """Launch a rollback to the retained collection; 409 while a job is running, or
-        when that collection was embedded from another render_version than the tiler's."""
+        when that collection was embedded from another render_version than the tiler's
+        or by another retriever than the one this process talks to."""
         async def prepare():
             abandoned, restored = await self.store.resolve()
             if restored is None:
@@ -133,6 +142,13 @@ class RevisionManager:
                     f"Previous collection {restored} was embedded from "
                     f"render_version {meta.get('render_version')} but the tiler renders "
                     f"{render_version}; chat would answer RENDER_VERSION_MISMATCH",
+                )
+
+            if not self.binding.fits(meta):
+                raise conflict(
+                    f"Previous collection {restored} was built by another retriever "
+                    f"({meta.get('retriever_model')}) than the one RETRIEVER_BASE_URL serves now; "
+                    f"chat would answer {self.binding.RETRIEVER_MISMATCH}",
                 )
 
             return self._rollback(abandoned, restored)
@@ -366,7 +382,8 @@ class RevisionManager:
 
                 return
 
-            await store.set_collection_metadata({"render_version": render_version}, collection=target)
+            # The build is this retriever's, whoever built the collection it replaces.
+            await store.set_collection_metadata({"render_version": render_version, **self.binding.stamp()}, collection=target)
 
             # Fencing: a process whose lease expired may already have been replaced by another.
             if not await coordinator.owns_revision():
