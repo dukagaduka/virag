@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pixelrag-over-qdrant-service"
-version = "0.1.0"
+version = "2.0.0"
 description = "OpenAI-compatible /v1 proxy that enables pixel-RAG over Qdrant + doc-tiler on demand"
 readme = "README.md"
 requires-python = ">=3.14"

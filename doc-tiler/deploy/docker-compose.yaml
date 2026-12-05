@@ -4,7 +4,7 @@ services:
       context: ..
       target: runtime
 
-    image: tiler:3.2.0
+    image: tiler:4.0.0
     # The runtime user (uid/gid 10001) is baked into the image and enforced by the
     # entrypoint; there is deliberately no `user:` override here.
     ports: ["8080:8080"]
@@ -37,7 +37,7 @@ services:
     build:
       context: ..
       target: test
-    image: tiler-test:3.2.0
+    image: tiler-test:4.0.0
     environment:
       TILER_DB_PATH: "/tmp/test/meta.sqlite"
       TILER_BLOB_DIR: "/tmp/test/blobs"

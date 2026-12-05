@@ -16,4 +16,4 @@ except ImportError:
 else:
     _sys.modules["sqlite3"] = _pysqlite3
 
-__version__ = "3.2.0"
+__version__ = "4.0.0"

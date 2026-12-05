@@ -11,7 +11,7 @@
 name: virag-load
 
 x-virag: &virag
-  image: ${VIRAG_IMAGE:-virag:0.1.0}
+  image: ${VIRAG_IMAGE:-virag:2.0.0}
   restart: "no"                     # a fault run stops and starts replicas itself
   stop_grace_period: 30s
   ulimits:                          # as the deployment's compose has it
@@ -53,7 +53,7 @@ services:
   virag-b: *virag
 
   tiler:
-    image: ${TILER_IMAGE:-tiler:3.2.0}
+    image: ${TILER_IMAGE:-tiler:4.0.0}
     restart: "no"
     shm_size: "1gb"
     environment:
@@ -97,7 +97,7 @@ services:
     build:
       context: .
       args:
-        VIRAG_IMAGE: ${VIRAG_IMAGE:-virag:0.1.0}
+        VIRAG_IMAGE: ${VIRAG_IMAGE:-virag:2.0.0}
     image: virag-load:local
     restart: "no"
     command: ["uvicorn", "stub:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--log-level", "warning"]

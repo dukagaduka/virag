@@ -160,7 +160,7 @@ Single-stage `Dockerfile` on `python:3.14-slim`:
   backend is away: a container is not to be restarted for that.
 
 ```bash
-docker build -t virag:0.1.0 .
+docker build -t virag:2.0.0 .
 ```
 
 ## Overload

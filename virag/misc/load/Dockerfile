@@ -1,6 +1,6 @@
 # The load stand's stub and runner: virag's own image (FastAPI, uvicorn, httpx2, numpy,
 # orjson are there already) plus a progress bar.
-ARG VIRAG_IMAGE=virag:0.1.0
+ARG VIRAG_IMAGE=virag:2.0.0
 FROM ${VIRAG_IMAGE}
 
 USER root

@@ -35,8 +35,8 @@ A two-stage build (`Dockerfile`):
   (same Chromium, same fonts) is what makes the rendering tests meaningful.
 
 ```bash
-docker build --target runtime -t tiler:3.2.0 .
-docker build --target test    -t tiler-test:3.2.0 .
+docker build --target runtime -t tiler:4.0.0 .
+docker build --target test    -t tiler-test:4.0.0 .
 ```
 
 Startup is wrapped in `tini` (PID 1, reaps Chromium's zombie renderers) →
@@ -69,7 +69,7 @@ changed:
   `--build-arg APT_SNAPSHOT=false` installs from the live mirrors instead (not
   reproducible — use only if snapshot.debian.org is unreachable).
 - **To ship the image to a machine without CDN access**, push it to a registry, or
-  `docker save tiler:3.2.0 | ssh host docker load`.
+  `docker save tiler:4.0.0 | ssh host docker load`.
 
 ### Upgrading Chromium, fonts or the base
 

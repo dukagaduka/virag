@@ -245,7 +245,7 @@ def create_app() -> FastAPI:
 
     app = FastAPI(
         title="Virag Pixel-RAG Proxy",
-        version="0.1.0",
+        version="2.0.0",
         description=DESCRIPTION,
         lifespan=lifespan,
         default_response_class=OrjsonResponse,
