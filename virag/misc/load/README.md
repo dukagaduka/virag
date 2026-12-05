@@ -54,6 +54,26 @@ docker compose run --rm -T runner --duration 240 --fault reranker:hangs=1@80-160
 `--fault ROLE:NAME=VALUE@FROM-TO` takes what the stub does: `down` (503), `hangs` (no
 answer while it is set), `refuses` (a status, e.g. 401), `error_rate`, `extra_ms`.
 
+## The gate
+
+`./gate.sh [report.json]` is the run a build has to pass: ten minutes of the usual load
+(12 chat callers, 2 enroll callers, a revision or a rollback a minute) with everything
+that can go away going away in the middle third of it:
+
+| At | What |
+|---|---|
+| 210 s | replica `a` is killed, and started again 15 s later |
+| 260 s | Valkey is frozen for 40 s — longer than a lock lasts, 15 s on this stand: what runs under one is stopped and rolled back |
+| 330 s | the tiler is restarted |
+| 350–375 s | the reranker is alive and silent |
+| 380–390 s | the VLM answers 503 |
+
+The runner goes with `--reroute`: a request whose replica is gone is sent to the other
+one, as a balancer in front of them would do it, and `rerouted` in the report says how
+many were. The gate is passed when every criterion of the verdict is met (exit code 0);
+the faults' own timeline is kept next to the report (`*.faults`), and `KEEP=1` leaves the
+stand up for a look at the logs.
+
 By hand, while a run goes on:
 
 ```bash

@@ -14,7 +14,9 @@ Four phases, each with its progress bar:
            for what was asked to be answered (`drain_seconds`). With `--fault` a stub
            upstream fails for a part of the load: `--fault reranker:hangs=1@80-160` makes
            the reranker hang from the 80th second to the 160th (`down`, `hangs`,
-           `refuses`, `error_rate`, `extra_ms` — what the stub's `/_stub/faults` takes);
+           `refuses`, `error_rate`, `extra_ms` — what the stub's `/_stub/faults` takes).
+           `--reroute` is for a run in which replicas are stopped: a request whose
+           replica is gone goes to the next one, as behind a balancer (`gate.sh`);
   settle   wait for the job in flight and for reconcile to finish what the load left;
   verify   read what Qdrant and the tiler hold and compare them.
 
@@ -269,12 +271,43 @@ class Stand:
         )
         self.turn = 0
 
+        self.reroute = args.reroute
+        self.rerouted = 0
+
+
+    # How a replica that is gone looks from here: no connection, or one cut off.
+    GONE = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.RemoteProtocolError, httpx2.ReadError, httpx2.WriteError)
+
 
     def replica(self) -> str:
         """The replicas in turn."""
         self.turn += 1
 
         return self.replicas[self.turn % len(self.replicas)]
+
+
+    async def post(self, path: str, **request) -> httpx2.Response:
+        """POST to the replicas in turn. With `--reroute` a request whose replica is gone
+        is sent again to the next one, as a balancer in front of them would do it: the
+        run then tells what a client sees while a replica is down, not that it is down."""
+        self.turn += 1
+
+        # Each replica once, beginning with the one whose turn it is: the turn moves on
+        # with every request, so the next one is not asked of it.
+        order = [self.replicas[(self.turn + nth) % len(self.replicas)] for nth in range(len(self.replicas))]
+        asked = order if self.reroute else order[:1]
+
+        for replica in asked:
+            try:
+                return await self.http.post(f"{replica}{path}", **request)
+
+            except self.GONE:
+                if replica is asked[-1]:
+                    raise
+
+                self.rerouted += 1
+
+        raise AssertionError("unreachable")
 
 
     async def ready(self, timeout: float = 180) -> None:
@@ -386,6 +419,7 @@ class Run:
             "requests": self.recorder.summary(args.duration),
             "drain_seconds": round(self.drain_seconds, 1),
             "anomalies": dict(self.recorder.anomalies),
+            "rerouted": self.stand.rerouted,
             "failures": self.recorder.failures(),
             "replicas": self.replicas_report(after_seed),
             "stub": stub,
@@ -533,9 +567,7 @@ class Run:
         started = time.monotonic()
 
         try:
-            answer = await self.stand.http.post(
-                f"{self.stand.replica()}/enroll", data=data, files=files, headers={**ADMIN, "X-Request-ID": request_id},
-            )
+            answer = await self.stand.post("/enroll", data=data, files=files, headers={**ADMIN, "X-Request-ID": request_id})
             self.recorder.add(kind, started, str(answer.status_code), request_id, self.detail(answer))
 
         except httpx2.RequestError as e:
@@ -593,9 +625,7 @@ class Run:
         started = time.monotonic()
 
         try:
-            answer = await self.stand.http.post(
-                f"{self.stand.replica()}/v1/chat/completions", json=body, headers={**USER, "X-Request-ID": request_id},
-            )
+            answer = await self.stand.post("/v1/chat/completions", json=body, headers={**USER, "X-Request-ID": request_id})
             self.recorder.add(kind, started, str(answer.status_code), request_id, self.detail(answer))
 
             # One turned away at the door (503 OVERLOADED) was never looked at: it proves nothing either way.
@@ -646,7 +676,7 @@ class Run:
             started = time.monotonic()
 
             try:
-                answer = await self.stand.http.post(f"{self.stand.replica()}{path}", headers={**ADMIN, "X-Request-ID": request_id})
+                answer = await self.stand.post(path, headers={**ADMIN, "X-Request-ID": request_id})
                 self.recorder.add(kind, started, str(answer.status_code), request_id, self.detail(answer))
 
             except httpx2.RequestError as e:
@@ -777,7 +807,8 @@ def summarize(report: dict) -> None:
         cells = [f"{numbers[key]:>7}" if numbers[key] is not None else f"{'-':>7}" for key in ("p50", "p95", "p99", "max")]
         say(f"{kind:<12} {numbers['count']:>6} {numbers['per_sec']:>6} {' '.join(cells)}  {numbers['outcomes']}")
 
-    say(f"\nthe load ended and what was asked was answered in {report['drain_seconds']} s")
+    say(f"\nthe load ended and what was asked was answered in {report['drain_seconds']} s"
+        + (f"; {report['rerouted']} request(s) found their replica gone and went to the next" if report["rerouted"] else ""))
     for replica, numbers in report["replicas"].items():
         say(f"{replica}: rss {numbers['rss_mib_after_seed']} → {numbers['rss_mib_last']} MiB (max {numbers['rss_mib_max']}), "
             f"waiting for a slot max {numbers['waiting_for_a_slot_max']}, in flight max {numbers['requests_in_flight_max']}")
@@ -812,6 +843,8 @@ def main() -> None:
     parser.add_argument("--stream-share", type=float, default=0.5, help="share of chats that are streamed")
     parser.add_argument("--long-share", type=float, default=0.02, help="share of chats whose question is too long for the retriever")
     parser.add_argument("--revision-every", type=float, default=45, help="seconds between revision / rollback starts; 0 = none")
+    parser.add_argument("--reroute", action="store_true",
+                        help="send a request whose replica is gone to the next one, as a balancer would (a run that restarts replicas)")
     parser.add_argument("--fault", action="append", default=[], metavar="ROLE:NAME=VALUE@FROM-TO",
                         help="a stub upstream's fault for a part of the load, e.g. reranker:hangs=1@80-160; may be given more than once")
     parser.add_argument("--sample-every", type=float, default=5, help="seconds between looks at the replicas' metrics")
