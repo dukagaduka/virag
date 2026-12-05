@@ -41,7 +41,7 @@ separate stack in `deploy/retriever/` that virag reaches over `RETRIEVER_BASE_UR
 | `virag` | the gateway | built from this repo; waits for its backends to be healthy. |
 | `tiler-virag` | doc-tiler | built from `../../doc-tiler`; mounts `tiler_metadata_schema.yaml` (see below). |
 | `qdrant-virag` | Qdrant | vector store. |
-| `valkey-virag` | Valkey 9 | coordination of virag processes (leases, documents being enrolled, the revision job, the reconcile lead); AOF on, no port published. |
+| `valkey-virag` | Valkey 9 | coordination of virag processes (documents being enrolled, the revision job, the reconcile lead); AOF on, no port published. |
 
 ### Connecting virag to the retriever stack
 
@@ -154,8 +154,8 @@ Single-stage `Dockerfile` on `python:3.14-slim`:
   --timeout-graceful-shutdown 20`); the Compose port mapping exposes it on
   `VIRAG_DEPLOY_PORT`. The graceful timeout stays under the service's
   `stop_grace_period: 30s`, so `docker stop` always reaches the shutdown that hands back
-  the lease, the revision job and the reconcile lead — instead of a SIGKILL leaving them
-  to expire.
+  the revision job and the reconcile lead — instead of a SIGKILL leaving them to run
+  out.
 - `HEALTHCHECK` curls `/health` — not `/ready`, which answers `503` for as long as a
   backend is away: a container is not to be restarted for that.
 
@@ -223,8 +223,8 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   | `virag_upstream_waiting{upstream}`, `virag_upstream_wait_seconds{upstream}` | Calls queued for a concurrency slot (`*_MAX_CONCURRENCY`) and how long they waited. |
   | `virag_upstream_resting{upstream}` | `1` while an upstream that kept failing is given a rest and not called — the reranker only; chats go on without it. Worth an alert when it stays `1`. |
   | `virag_backend_seconds{backend,op}`, `virag_backend_unavailable_total{backend,op}` | Qdrant and Valkey operations. |
-  | `virag_lease_renew_failures_total` | Heartbeats that could not renew the process's lease: Valkey does not answer. |
-  | `virag_leases_lost_total` | Times the process found its lease expired and went on under a new one — after an outage of Valkey, or a stall of the process, longer than `VIRAG_PROCESS_TTL_SEC`. |
+  | `virag_lock_renew_failures_total` | Rounds in which the process could not renew what it holds: Valkey does not answer. Three in a row stop the work under them. |
+  | `virag_locks_lost_total` | Times work of the process — an enroll, a reconcile batch, a revision job — was stopped because its lock could not be kept: Valkey was away, or the process stalled, for too long (`VIRAG_LOCK_TTL_SEC`). Worth an alert. |
   | `virag_enrolls_total{result}`, `virag_enroll_points_total`, `virag_enroll_seconds` | Enrolls: `enrolled`, `refused`, `in_progress`, `failed`. |
   | `virag_reconcile_leader`, `virag_reconcile_seconds`, `virag_reconcile_docs_total{action}` | Reconcile: who leads, how long a pass takes, docs `deleted` (the tiler no longer serves them), `indexed` (from scratch, from the stored tiles), `busy` (left to the enroll holding them), `failed`. |
   | `virag_revision_running{kind}`, `virag_revision_jobs_total{kind,state}`, `virag_revision_docs_total{result}` | Revision and rollback jobs of this process. |
@@ -236,11 +236,10 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   the tiler writes the same id for the calls virag makes to it. One `virag.access` line
   per request says how it ended — `POST /enroll 200 0.412s`; probes and scrapes are
   `DEBUG`. uvicorn's own access log is off: it cannot name the request. Notable lines: the
-  `ready: …` summary at startup (all backends + `render_version`), `lease: <token>
-  (<host>/<pid>)` naming the process in Valkey, `<key>: taken over from dead process` when a
-  revision job, the reconcile lead or a document being enrolled moves, `lease: … expired … going on under …`
-  (warning) when a process outlived its lease — Valkey was away, or the process stalled, longer than
-  `VIRAG_PROCESS_TTL_SEC` — and took a new one, `lease: cannot renew` while Valkey does not answer, `reranker: off` (warning) when none is configured, per-request `rag
+  `ready: …` summary at startup (all backends + `render_version`), `locks: this process is <token>
+  (<host>/<pid>)` naming the process in Valkey, `locks: cannot renew` (warning) while Valkey does not
+  answer, `<key>: no longer this process's` (error) when a lock was found gone — the process stalled past
+  `VIRAG_LOCK_TTL_SEC`, or the key was removed — and the work under it stopped, `reranker: off` (warning) when none is configured, per-request `rag
   query` / `rag retrieved` / `rag reranked` / `rag injected` counts, `rag rerank failed`
   (a warning for an outage, an error for a refusal) when a chat fell back to the
   retriever's order, `reranker failed 5 calls in a row: it is not called for the next

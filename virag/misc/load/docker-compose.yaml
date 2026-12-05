@@ -21,7 +21,7 @@ x-virag: &virag
     VIRAG_API_KEY: load-user-key
     VIRAG_ADMIN_API_KEY: load-admin-key
     VIRAG_RECONCILE_INTERVAL_SEC: 15
-    VIRAG_PROCESS_TTL_SEC: 15
+    VIRAG_LOCK_TTL_SEC: 15
     QDRANT_BASE_URL: http://qdrant:6333
     QDRANT_API_KEY: load-qdrant-key
     QDRANT_COLLECTION_NAME: load

@@ -1,24 +1,28 @@
-"""Coordination of virag processes through Valkey: who is alive, who enrolls which
-document, who runs the revision, who leads reconcile.
+"""Coordination of virag processes through Valkey: who enrolls which document, who
+runs the revision, who leads reconcile.
 
-Every process holds a lease, `procs:<token>` — the only key with a TTL. It renews it
-every ttl/3 with SET XX (only while it still exists), so an expired lease never comes
-back: a dead token stays dead. A process that finds its own lease gone — Valkey was
-away, or the process stalled, longer than the TTL — goes on under a new token: what it
-held under the old one is the others' to take, and it no longer counts it its own.
+A lock is one key: its name says what is locked, its value is the token of the process
+that took it, and it has a TTL (`VIRAG_LOCK_TTL_SEC`). It is taken with SET NX; the
+process renews what it holds every quarter of the TTL with SET IFEQ <own token> — only
+while the key is still its own, so a lock that ran out never comes back; it is released
+with DELIFEQ <own token>. A process that dies releases nothing, and has nothing taken
+from it: its locks run out by themselves.
 
-Whatever a process holds is one key: its name says what is held, its value is the
-holder's token, and it has no TTL of its own. It is taken with SET NX; once the
-holder's lease is gone it is free, and is taken over with SET IFEQ <dead token>, so of
-two processes racing for it exactly one wins; it is released with DELIFEQ <own token>.
+Work runs under its lock and does not outlive it. A process knows by its own clock
+until when a lock is its own for sure: the TTL after the last renewal Valkey answered.
+Work whose lock went unrenewed for four fifths of the TTL — Valkey does not answer — is
+stopped there (`LockLost`, a 503), while the lock still holds, so that what the work
+began is cleaned up under it: an enroll drops the points it wrote, a revision its
+build. A lock found gone or another's at a renewal, or past its time when the process
+looks — the process stalled for longer than the TTL — stops its work at once, and that
+work cleans nothing up: what it would touch may be another's by now.
 
 Keys (under VALKEY_PREFIX):
 
-  procs:<token>       the lease: {host, pid, started_at}, TTL VIRAG_PROCESS_TTL_SEC
-  enroll:<doc_id>     held by the process writing this document's points
-  revision:on         held by the process running a revision or rollback
-  reconcile:on        held by the reconcile leader
-  revision:status     the job status, with its owner
+  enroll:<doc_id>     the process writing this document's points
+  revision:on         the process running a revision or rollback
+  reconcile:on        the reconcile leader
+  revision:status     the job status, with its owner (no TTL)
 
 Nothing here is the record of anything: what is indexed is read from Qdrant, what there
 is to index from the tiler. Losing every key loses no work, only who was doing it.
@@ -36,6 +40,7 @@ import socket
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Iterable
 
 from virag import metrics
@@ -65,93 +70,74 @@ class EnrollInProgress(ApiError):
         )
 
 
+class LockLost(ApiError):
+    """Work was stopped: the lock it ran under could not be kept."""
+
+    def __init__(self, what: str, why: str) -> None:
+
+        super().__init__(status_code=503, message=f"Stopped, nothing of it is kept: {why} ({what})")
+
+
+@dataclass(slots=True, eq=False)
+class Held:
+    """What one piece of work holds: the names of its locks, until when they are this
+    process's for sure, and the deadline of the work running under them."""
+
+    names: frozenset[str]
+    until: float                                # by the loop's clock
+    watch: asyncio.Timeout | None = None        # while work runs under them
+    lost: bool = False                          # found gone or another's at a renewal
+
+
 class Coordinator:
-    """This process's lease, and every cluster-wide rule built on leases."""
+    """What this process holds cluster-wide, and every rule built on it."""
 
     # How often drain looks at the documents it waits for.
     DRAIN_POLL_SEC = 0.5
 
+    # Parts of the TTL. What is held is renewed every quarter of it; work whose lock
+    # went unrenewed for four fifths of it is stopped — three renewals were tried by
+    # then, and a fifth is left to clean up while the lock still holds.
+    RENEW_EVERY = 1 / 4
+    STOP_AFTER  = 4 / 5
 
-    def __init__(self, valkey: ValkeyStore, store: QdrantStore, *, process_ttl_sec: int):
+
+    def __init__(self, valkey: ValkeyStore, store: QdrantStore, *, lock_ttl_sec: float):
 
         self.valkey = valkey
         self.store  = store
-        self.ttl    = process_ttl_sec
+        self.ttl    = lock_ttl_sec
 
-        self.token = ""
-        self.identity: dict = {}
+        # This process, as the others know it: the value of every lock it takes.
+        self.token = uuid.uuid4().hex
+        self.identity = {
+            "token": self.token,
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "started_at": int(time.time()),
+        }
 
-        # What this process holds: name → the token it took it with. A process whose
-        # lease expired has a new token; this is how it still knows which keys are its
-        # own to let go of — it no longer holds them (`_holds`), but nobody else should
-        # have to find them dead.
-        self._taken: dict[str, str] = {}
-
-        # What it is done with and could not release, Valkey being away, likewise.
-        self._unreleased: dict[str, str] = {}
-
-        self._new_token()
+        # What this process holds now: lock name → what it was taken with.
+        self._held: dict[str, Held] = {}
 
 
     # ------------------------------------------------------------------ #
-    # this process's lease
+    # keeping what is held
     # ------------------------------------------------------------------ #
-    async def register(self) -> None:
-        """Take this process's lease (a fresh token, so it cannot exist yet)."""
-        await self.valkey.set_ttl(self._lease_key(self.token), self.identity, self.ttl, nx=True)
-        log.info("lease: %s (%s/%s)", self.token, self.identity["host"], self.identity["pid"])
-
-
-    async def heartbeat(self) -> None:
-        """Renew the lease every ttl/3 until cancelled.
-
-        A lease found expired means the other processes already count this one dead and
-        may have taken what it held. The process does not stop for that — an outage of
-        Valkey longer than the TTL would stop every process at once, and none of them
-        needs Valkey to answer a chat. It takes a lease under a new token instead: what
-        it held under the old one it holds no more (`_holds`), so a job of its own fails
-        at its next fencing check and a rollback of its own enroll deletes nothing.
-        """
-        expired = None                                          # the token found gone, until a new lease is taken
+    async def keep(self) -> None:
+        """Renew what this process holds, every quarter of the TTL, until cancelled."""
+        log.info("locks: this process is %s (%s/%s); what it holds runs out %gs after its last renewal",
+                 self.token, self.identity["host"], self.identity["pid"], self.ttl)
 
         while True:
-            await asyncio.sleep(self.ttl / 3)
-
-            try:
-                # Valkey answers again: let go of what was done with while it did not.
-                await self._release_late()
-
-                if expired is None:
-                    if await self.valkey.set_ttl(self._lease_key(self.token), self.identity, self.ttl, xx=True):
-                        continue
-
-                    expired = self.token
-                    self._new_token()
-
-                await self.register()
-
-            except ApiError as e:
-                metrics.LEASE_RENEW_FAILURES.inc()
-                log.warning("lease: cannot renew (%s); retrying", e.message)
-                continue
-
-            metrics.LEASES_LOST.inc()
-            log.warning(
-                "lease: %s expired — Valkey was away, or this process stalled, for more than %ss. The other "
-                "processes count it dead and may have taken what it held; going on under %s",
-                expired, self.ttl, self.token,
-            )
-            expired = None
+            await asyncio.sleep(self.ttl * self.RENEW_EVERY)
+            await self._renew()
 
 
     async def close(self) -> None:
-        """Hand back the reconcile lead and the lease, so the others need not wait out the TTL."""
-        try:
-            await self._release(RECONCILE_ON)
-            await self.valkey.delete(self._lease_key(self.token))
-
-        except ApiError as e:
-            log.warning("lease: cannot release (%s); it expires in %ss", e.message, self.ttl)
+        """Release what is still held — the reconcile lead — so nobody waits out the TTL."""
+        for held in self._all_held():
+            await self._release(held)
 
 
     # ------------------------------------------------------------------ #
@@ -163,67 +149,54 @@ class Coordinator:
         or the rollback: nobody else writes or deletes them meanwhile, and a second
         enroll of it is refused (EnrollInProgress). Yields the collection the serving
         alias resolves to now, so every write and the rollback delete go there and the
-        document lands in one collection whole.
+        document lands in one collection whole. The body is stopped (LockLost) when the
+        document cannot be kept.
 
         The document is held before the alias is resolved; an enroll that finds the alias
         moved when it is done indexes its document into the collection then serving."""
-        name = self._enroll_key(doc_id)
+        held = await self._take([self._enroll_key(doc_id)])
 
-        if await self._take(name) is not None:
+        if not held.names:
             raise EnrollInProgress(doc_id)
 
         try:
-            yield await self.store.serving_physical()
+            async with self._under(held):
+                yield await self.store.serving_physical()
 
         finally:
-            try:
-                await self._release(name)
-
-            except ApiError as e:  # never mask the write's own outcome
-                log.error("enroll: cannot release doc_id=%s (%s); it is released once Valkey answers", doc_id, e.message)
+            await self._release(held)
 
 
     @asynccontextmanager
     async def holding(self, doc_ids: Iterable[str]):
         """Hold many documents at once, as `enrolling` holds one: for a reconcile pass,
         which writes or deletes the points of a whole batch of them. Yields the ones it
-        took; a document a live process holds — its enroll is running — is left out, and
-        is that enroll's to finish."""
-        taken: set[str] = set()
+        took; a document held already — its enroll is running — is left out, and is
+        that enroll's to finish. The body is stopped (LockLost) when they cannot be kept."""
+        held = await self._take([self._enroll_key(doc_id) for doc_id in doc_ids])
 
         try:
-            for doc_id in doc_ids:
-                if await self._take(self._enroll_key(doc_id)) is None:
-                    taken.add(doc_id)
-
-            yield taken
+            async with self._under(held):
+                yield {name.removeprefix(self._enroll_key("")) for name in held.names}
 
         finally:
-            for doc_id in taken:
-                try:
-                    await self._release(self._enroll_key(doc_id))
-
-                except ApiError as e:  # never mask the pass's own outcome
-                    log.error("reconcile: cannot release doc_id=%s (%s); it is released once Valkey answers", doc_id, e.message)
+            await self._release(held)
 
 
-    async def holds_enroll(self, doc_id: str) -> bool:
-        """Fencing before the rollback delete: the document is still this process's."""
-        return await self._holds(self._enroll_key(doc_id))
+    def holds_enroll(self, doc_id: str) -> bool:
+        """Before the rollback delete: the document is still this process's."""
+        return self._holds(self._enroll_key(doc_id))
 
 
     async def enrolling_now(self) -> dict[str, str]:
-        """doc_id → the token of the live process enrolling it, across the cluster; what
-        dead processes held is dropped on the way."""
+        """doc_id → the token of the process enrolling it, across the cluster."""
         names = await self.valkey.names(self._enroll_key("*"))
-        held = {name: holder for name, holder in zip(names, await self.valkey.get_each(names)) if holder is not None}
-        alive = await self._alive(held.values())
+        holders = await self.valkey.get_each(names)
 
-        for name, holder in held.items():
-            if not alive[holder]:
-                await self.valkey.delete_ifeq(name, holder)
-
-        return {name.removeprefix(self._enroll_key("")): holder for name, holder in held.items() if alive[holder]}
+        return {
+            name.removeprefix(self._enroll_key("")): holder
+            for name, holder in zip(names, holders) if holder is not None
+        }
 
 
     async def drain(self, timeout: float) -> bool:
@@ -251,40 +224,57 @@ class Coordinator:
     # the revision / rollback job
     # ------------------------------------------------------------------ #
     async def acquire_revision(self) -> dict | None:
-        """Take `revision:on` for a job of this process — free, or held by a dead process
-        (taken over). None once taken; otherwise the status of the live job holding it."""
-        if await self._take(REVISION_ON) is None:
+        """Take `revision:on` for a job of this process. None once taken; otherwise the
+        status of the job holding it."""
+        if (await self._take([REVISION_ON])).names:
             return None
 
         return await self.get_status()
 
 
-    async def owns_revision(self) -> bool:
-        """Fencing before an irreversible step: the job is still this process's."""
-        return await self._holds(REVISION_ON)
+    @asynccontextmanager
+    async def revising(self):
+        """Run the job in the body under `revision:on`, taken with `acquire_revision`:
+        it is stopped (LockLost) when the job cannot be kept."""
+        held = self._held.get(REVISION_ON)
+
+        if held is None:
+            raise LockLost(REVISION_ON, "the job is not this process's")
+
+        async with self._under(held):
+            yield
+
+
+    def owns_revision(self) -> bool:
+        """Before the alias is moved or a collection dropped: the job is still this process's."""
+        return self._holds(REVISION_ON)
 
 
     async def release_revision(self) -> None:
-        """Release `revision:on` if this process still holds it."""
-        await self._release(REVISION_ON)
+        """Release `revision:on` if this process holds it."""
+        held = self._held.get(REVISION_ON)
+
+        if held is not None:
+            await self._release(held)
 
 
     async def set_status(self, status: dict) -> None:
-        """Publish the job status — only while this process still holds the job, so one
-        that lost it never overwrites the status of the job that took over."""
-        if await self.valkey.get(REVISION_ON) == self.token:
+        """Publish the job status — only while the job is still this process's, so one
+        that lost it never overwrites the status of the job that came after."""
+        if self.owns_revision():
             await self.valkey.set_json(REVISION_STATUS, status)
 
 
     async def get_status(self) -> dict:
-        """The current or last job's status, from any process. A running job whose
-        owner's lease is gone ended with its process: failed if the alias had not moved
-        — nothing changed; degraded if it had — the collection it was moving the alias
-        to serves, and the reconcile pass indexes what it may lack."""
+        """The current or last job's status, from any process. A running job whose owner
+        no longer holds `revision:on` ended without saying so — its process died, or
+        could not reach Valkey: failed if the alias had not moved — nothing changed;
+        degraded if it had — the collection it was moving the alias to serves, and the
+        reconcile pass indexes what it may lack."""
         status = await self.valkey.get_json(REVISION_STATUS) or {"state": "idle"}
         owner = status.get("owner") or {}
 
-        if status.get("state") == "running" and owner.get("token") and await self._owner_dead(owner["token"]):
+        if status.get("state") == "running" and owner.get("token") and await self.valkey.get(REVISION_ON) != owner["token"]:
             lost = f"owner lost ({owner.get('host')}/{owner.get('pid')})"
 
             if status.get("collection") == await self.store.serving_physical():
@@ -299,102 +289,159 @@ class Coordinator:
     # reconcile
     # ------------------------------------------------------------------ #
     async def lead_reconcile(self) -> bool:
-        """Whether this process runs the reconcile pass: it leads already, takes the free
-        lead, or takes it over from a dead leader. The lead is held while the leader lives."""
-        return await self._take(RECONCILE_ON) in (None, self.token)
+        """Whether this process runs the reconcile pass: it leads already, or takes the
+        free lead. The lead is held while the leader lives and Valkey answers it."""
+        held = self._held.get(RECONCILE_ON)
+
+        if held is not None:
+            if self._valid(held):
+                return True
+
+            # Ran out while Valkey was away: taken anew, like anybody would.
+            self._forget(held)
+
+        return bool((await self._take([RECONCILE_ON])).names)
 
 
     # ------------------------------------------------------------------ #
-    # internals: what a process holds, and whether its holder is alive
+    # internals: taking, keeping, releasing
     # ------------------------------------------------------------------ #
-    async def _take(self, name: str) -> str | None:
-        """Take `name` for this process — free, or held by a dead process (taken over).
-        None once taken; otherwise the token of the live process holding it, which may
-        be this one."""
-        token = self.token
+    async def _take(self, names: Iterable[str]) -> Held:
+        """Take the locks of `names` that are free. What comes back holds the ones taken
+        — none, when every one of them is held, by this process or by another."""
+        free = [name for name in names if name not in self._held]
+        asked_at = self._now()
 
-        while True:
-            if await self.valkey.set_nx(name, token):
-                self._taken[name] = token
+        taken = await self.valkey.set_nx_each(free, self.token, self.ttl)
 
-                return None
+        held = Held(frozenset(name for name, ok in zip(free, taken) if ok), asked_at + self.ttl)
 
-            holder = await self.valkey.get(name)
-            if holder is None:
-                continue                                        # released meanwhile
+        for name in held.names:
+            self._held[name] = held
 
-            if not await self._owner_dead(holder):
-                return holder
-
-            if await self.valkey.set_ifeq(name, token, holder):
-                self._taken[name] = token
-                log.warning("%s: taken over from dead process %s", name, holder)
-
-                return None
-            # Another process took it over first: the next round reads its token.
+        return held
 
 
-    async def _holds(self, name: str) -> bool:
-        """Fencing before an irreversible step: this process still holds `name` and its
-        lease has not expired — nobody may have taken `name` over."""
-        return (
-            await self.valkey.get(name) == self.token
-            and await self.valkey.exists(self._lease_key(self.token))
-        )
+    async def _release(self, held: Held) -> None:
+        """Let go of what is held. Never raises: a lock Valkey cannot be told to drop
+        runs out by itself."""
+        try:
+            # Past its time it is nobody's to delete: the name may be held anew by now —
+            # by this very process too, under the same token.
+            if self._valid(held):
+                await self.valkey.delete_ifeq_each(sorted(held.names), self.token)
+
+        except ApiError as e:
+            log.warning("%s: cannot release (%s); it runs out by itself within %gs", self._said(held), e.message, self.ttl)
+
+        finally:
+            self._forget(held)
 
 
-    async def _release(self, name: str) -> None:
-        """Release `name` if it is still held under the token this process took it with —
-        which is not its token of today when its lease expired in between: the key is
-        then let go of all the same, unless another process has taken it over. When
-        Valkey cannot be told so right now, the heartbeat tells it as soon as it answers
-        (`_release_late`): a process that goes on living must not go on holding what it
-        is done with."""
-        token = self._taken.pop(name, self.token)
+    async def _renew(self) -> None:
+        """One round of renewals: everything held, in one round trip. Never raises."""
+        asked = [held for held in self._all_held() if not held.lost]
+        names = sorted(name for held in asked for name in held.names)
+
+        if not names:
+            return
+
+        asked_at = self._now()
 
         try:
-            await self.valkey.delete_ifeq(name, token)
+            kept = dict(zip(names, await self.valkey.set_ifeq_each(names, self.token, self.token, self.ttl)))
 
-        except ApiError:
-            self._unreleased[name] = token
-            raise
+        except ApiError as e:
+            metrics.LOCK_RENEW_FAILURES.inc()
+            log.warning("locks: cannot renew (%s); the work under them is stopped unless Valkey answers in time", e.message)
 
+            return
 
-    async def _release_late(self) -> None:
-        """Release what could not be released when it was done with, each under the
-        token it was taken with."""
-        for name, token in list(self._unreleased.items()):
-            await self.valkey.delete_ifeq(name, token)
-            del self._unreleased[name]
+        for held in asked:
+            if any(self._held.get(name) is not held for name in held.names):
+                continue                                        # released meanwhile
 
-            log.warning("%s: released late, Valkey was away when it was done with", name)
+            if all(kept[name] for name in held.names):
+                held.until = asked_at + self.ttl
 
+            else:
+                held.lost = True
+                log.error("%s: no longer this process's — it ran out, or was removed; the work under it is stopped", self._said(held))
 
-    async def _alive(self, tokens: Iterable[str]) -> dict[str, bool]:
-        tokens = sorted(set(tokens))
-        found = await self.valkey.exists_each(self._lease_key(token) for token in tokens)
-
-        return dict(zip(tokens, found))
+            self._rewatch(held)
 
 
-    async def _owner_dead(self, token: str) -> bool:
-        return not (await self._alive([token]))[token]
+    @asynccontextmanager
+    async def _under(self, held: Held):
+        """Run the body under what is held. It is stopped when that cannot be kept: the
+        body is cancelled where it waits, what it cleans up on the way out runs, and
+        LockLost is raised in its place."""
+        try:
+            async with asyncio.timeout_at(self._deadline(held)) as held.watch:
+                yield
+
+        except TimeoutError:
+            if not held.watch.expired():
+                raise                                           # a deadline of the body's own
+
+            metrics.LOCKS_LOST.inc()
+
+            if self._valid(held):
+                raise LockLost(self._said(held), f"Valkey has not answered for {self.ttl * self.STOP_AFTER:g} s") from None
+
+            raise LockLost(self._said(held), "its lock ran out under this process") from None
+
+        finally:
+            held.watch = None
 
 
-    def _new_token(self) -> None:
-        """A token nobody has seen: this process as the others are to know it from now on."""
-        self.token = uuid.uuid4().hex
-        self.identity = {
-            "token": self.token,
-            "host": socket.gethostname(),
-            "pid": os.getpid(),
-            "started_at": int(time.time()),
-        }
+    def _rewatch(self, held: Held) -> None:
+        """Move the deadline of the work under `held` to where its locks now allow."""
+        if held.watch is not None and not held.watch.expired():
+            held.watch.reschedule(self._deadline(held))
+
+
+    def _deadline(self, held: Held) -> float:
+        """When the work under `held` is stopped, unless a renewal comes first."""
+        if held.lost:
+            return self._now()
+
+        return held.until - self.ttl * (1 - self.STOP_AFTER)
+
+
+    def _holds(self, name: str) -> bool:
+        held = self._held.get(name)
+
+        return held is not None and self._valid(held)
+
+
+    def _valid(self, held: Held) -> bool:
+        """The locks are this process's for sure: nobody may have taken them."""
+        return not held.lost and self._now() < held.until
+
+
+    def _forget(self, held: Held) -> None:
+        for name in held.names:
+            if self._held.get(name) is held:
+                del self._held[name]
+
+
+    def _all_held(self) -> list[Held]:
+        """Everything held, each piece of work's once."""
+        return list({id(held): held for held in self._held.values()}.values())
 
 
     @staticmethod
-    def _lease_key(token: str) -> str:
-        return f"procs:{token}"
+    def _said(held: Held) -> str:
+        """What is held, for a log line or an error."""
+        names = sorted(held.names)
+
+        return names[0] if len(names) == 1 else f"{names[0]} and {len(names) - 1} more"
+
+
+    @staticmethod
+    def _now() -> float:
+        return asyncio.get_running_loop().time()
 
 
     @staticmethod

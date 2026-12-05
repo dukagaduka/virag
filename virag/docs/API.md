@@ -173,7 +173,7 @@ enroll is merged into the document's metadata in the tiler.
 `/enroll` on any virag process, or indexed by a reconcile pass — another enroll of the
 same document (the same bytes, whatever the name) answers `409 ENROLL_IN_PROGRESS` and
 changes nothing; retry once the first is done. A process that died mid-enroll holds its
-documents for up to `VIRAG_PROCESS_TTL_SEC` more.
+documents for up to `VIRAG_LOCK_TTL_SEC` more.
 
 **Where metadata lives.** In the tiler only. A Qdrant point carries what fetching and
 checking its tile takes (`doc_id`, `tile_num`, `image_hash`, `render_version`) and no
@@ -217,8 +217,10 @@ It runs in the **background**, in whichever virag process the request lands on: 
 call returns `202` with the job status at once. One job runs at a time across every
 process — a second call while one runs is `409 CONFLICT` (with that job's status), and
 so is a call while the tiler is not serving (its own revision is pending or running). A
-job that stopped before its swap — its process died, was shut down, or a backend failed
-it — is taken over by the next call, from scratch; one that stopped after the swap is
+job that stopped before its swap — its process died, was shut down, could not reach
+Valkey for too long, or a backend failed it — is begun anew by the next call, from
+scratch (after a process that died, once its lock ran out: `VIRAG_LOCK_TTL_SEC` at
+most); one that stopped after the swap is
 finished by virag itself (see `GET /revision`). Incomplete and quarantined tiler docs
 are skipped (they have no servable tiles; re-enroll them). The new collection is stamped
 with the tiler's `render_version`; if the tiler's changes before the swap, the job fails
@@ -316,7 +318,7 @@ Every error uses one shape:
 | `422` | `UNPROCESSABLE` | Bad request body/JSON, invalid `rag` field, RAG on with no query text, bad `metadata`; a question or a tile the retriever will not take (too long for the model, say) — its own words are in the message. The same request would fail the same way. |
 | `502` | `UPSTREAM_FAILURE` | A backend refuses what virag sent it (a wrong key, model or route — `details.upstream_status` is its 4xx), the VLM could not be reached, or the tiler failed a stream it had begun. Waiting does not help: it is the deployment's to fix. |
 | `503` | `OVERLOADED` | This process answers as many chats (or serves as many enrolls) at once as it may (`VIRAG_MAX_CONCURRENT_CHATS`, `VIRAG_MAX_CONCURRENT_ENROLLS`): nothing is wrong, try again in a moment (`Retry-After: 1`). |
-| `503` | `NOT_READY` | A backend is unreachable, timed out or answered 5xx / 408 / 429 (`details.upstream_status`); the tiler is not serving during a RAG chat; Valkey is unreachable during an enroll or a revision call; queried before startup finished. Worth trying again. |
+| `503` | `NOT_READY` | A backend is unreachable, timed out or answered 5xx / 408 / 429 (`details.upstream_status`); the tiler is not serving during a RAG chat; Valkey is unreachable when an enroll or a revision call begins, or stayed away for so long under a running enroll that it was stopped and rolled back; queried before startup finished. Worth trying again. |
 | `500` | `INTERNAL_ERROR` | Unexpected server error. |
 
 Every `503` carries `Retry-After` (seconds): 1 for `OVERLOADED`, the backend's own value

@@ -12,7 +12,7 @@ from virag.errors import ApiError
 from virag.reconcile import Reconciler
 from virag.settings import EnrollSettings
 
-from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, lease_key, make_coordinator
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, make_coordinator
 
 
 def _reconciler(store, tiler, coordinator=None, *, binding=None) -> Reconciler:
@@ -169,14 +169,13 @@ def test_a_doc_an_enroll_finished_before_it_was_held_is_not_written_again():
     assert store.indexed() == {"raced": 3} and done.indexed == 0
 
 
-def test_a_doc_of_a_dead_process_is_indexed():
+def test_a_doc_whose_enroll_died_is_indexed_once_its_lock_ran_out():
     store, tiler = FakeStore(), FakeTiler()
     store.hold("orphan", 0, unmarked=1)
     tiler.stored = [_doc("orphan", 2)]
     coordinator = make_coordinator(store)
     dead = make_coordinator(store, valkey=coordinator.valkey)
-    coordinator.valkey.values["enroll:orphan"] = (dead.token, None)
-    coordinator.valkey.expire(lease_key(dead))                          # it died mid-enroll
+    coordinator.valkey.values["enroll:orphan"] = (dead.token, 0.0)     # it died mid-enroll, a ttl ago
 
     done = _pass(store, tiler, coordinator)
 

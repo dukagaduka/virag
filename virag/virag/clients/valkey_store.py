@@ -21,9 +21,9 @@ JsonValue: TypeAlias = dict[str, Any] | list[Any] | str | int | float | bool | N
 
 
 class ValkeyStore:
-    """Async API to Valkey: plain and JSON values, conditional writes and sets, every
-    key under one prefix. It knows nothing of what the keys mean — that is the
-    Coordinator's."""
+    """Async API to Valkey: plain and JSON values, and values that are set, kept and
+    deleted on a condition and run out by themselves, every key under one prefix. It
+    knows nothing of what the keys mean — that is the Coordinator's."""
 
     # SET … IFEQ arrived in Valkey 8.1, DELIFEQ in 9.0: compare-and-set / -delete
     # without Lua.
@@ -122,52 +122,27 @@ class ValkeyStore:
 
 
     @_unavailable_as_503
-    async def set_nx(self, name: str, value: str) -> bool:
-        """Set `name` only if it does not exist yet. True if it was set."""
-        return bool(await self.redis.set(self._key(name), value, nx=True))
+    async def set_nx_each(self, names: Iterable[str], value: str, ttl_sec: float) -> list[bool]:
+        """Set each of `names` that does not exist yet, to expire in `ttl_sec`. Which were
+        set, in one round trip."""
+        return await self._each(("SET", self._key(name), value, "NX", "PX", self._ms(ttl_sec)) for name in names)
 
 
     @_unavailable_as_503
-    async def set_ifeq(self, name: str, value: str, expected: str) -> bool:
-        """Set `name` only if it holds `expected` now. True if it was set."""
+    async def set_ifeq_each(self, names: Iterable[str], value: str, expected: str, ttl_sec: float) -> list[bool]:
+        """Set each of `names` that holds `expected` now, to expire in `ttl_sec` from now.
+        Which were set, in one round trip."""
         # Sent as is: redis-py flags its own `ifeq` argument experimental (Redis' variant).
-        return bool(await self.redis.execute_command("SET", self._key(name), value, "IFEQ", expected))
-
-
-    @_unavailable_as_503
-    async def set_ttl(
-        self,
-        name: str,
-        value: JsonValue,
-        ttl_sec: float,
-        *,
-        nx: bool = False,
-        xx: bool = False,
-    ) -> bool:
-        """Set `name` to expire in `ttl_sec`; `nx` only if it does not exist, `xx` only if
-        it still does. True if it was set."""
-        return bool(
-            await self.redis.set(self._key(name), orjson.dumps(value), px=int(ttl_sec * 1000), nx=nx, xx=xx)
+        return await self._each(
+            ("SET", self._key(name), value, "IFEQ", expected, "PX", self._ms(ttl_sec)) for name in names
         )
 
 
     @_unavailable_as_503
-    async def exists(self, name: str) -> bool:
-        return bool(await self.redis.exists(self._key(name)))
-
-
-    @_unavailable_as_503
-    async def exists_each(self, names: Iterable[str]) -> list[bool]:
-        """Whether each of `names` exists, in one round trip."""
-        names = list(names)
-        if not names:
-            return []
-
-        pipe = self.redis.pipeline(transaction=False)
-        for name in names:
-            pipe.exists(self._key(name))
-
-        return [bool(found) for found in await pipe.execute()]
+    async def delete_ifeq_each(self, names: Iterable[str], expected: str) -> list[bool]:
+        """Delete each of `names` that holds `expected` now. Which were deleted, in one
+        round trip."""
+        return await self._each(("DELIFEQ", self._key(name), expected) for name in names)
 
 
     @_unavailable_as_503
@@ -189,17 +164,26 @@ class ValkeyStore:
         return [key.removeprefix(prefix) async for key in self.redis.scan_iter(match=self._key(pattern), count=1000)]
 
 
-    @_unavailable_as_503
-    async def delete(self, *names: str) -> None:
-        if names:
-            await self.redis.delete(*(self._key(name) for name in names))
-
-
-    @_unavailable_as_503
-    async def delete_ifeq(self, name: str, expected: str) -> bool:
-        """Delete `name` only if it holds `expected` now. True if it was deleted."""
-        return bool(await self.redis.execute_command("DELIFEQ", self._key(name), expected))
-
-
     async def close(self) -> None:
         await self.redis.aclose()
+
+
+    # ------------------------------------------------------------------ #
+    # internals
+    # ------------------------------------------------------------------ #
+    async def _each(self, commands: Iterable[tuple]) -> list[bool]:
+        """Send `commands` in one round trip; whether each of them did what it says."""
+        commands = list(commands)
+        if not commands:
+            return []
+
+        pipe = self.redis.pipeline(transaction=False)
+        for command in commands:
+            pipe.execute_command(*command)
+
+        return [bool(done) for done in await pipe.execute()]
+
+
+    @staticmethod
+    def _ms(seconds: float) -> int:
+        return max(1, int(seconds * 1000))

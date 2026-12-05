@@ -31,7 +31,7 @@ _ALL_KEYS = {
     "RETRIEVER_CONNECT_TIMEOUT_SEC", "RETRIEVER_MAX_CONNECTIONS", "RETRIEVER_MAX_RETRIES",
     "TILER_CONNECT_TIMEOUT_SEC", "TILER_MAX_CONNECTIONS", "TILER_MAX_RETRIES", "TILER_MAX_CONCURRENCY",
     "HTTP_RETRY_BACKOFF_BASE_SEC", "HTTP_RETRY_BACKOFF_CAP_SEC",
-    "VALKEY_URL", "VALKEY_PREFIX", "VALKEY_TIMEOUT_SEC", "VALKEY_MAX_CONNECTIONS", "VIRAG_PROCESS_TTL_SEC",
+    "VALKEY_URL", "VALKEY_PREFIX", "VALKEY_TIMEOUT_SEC", "VALKEY_MAX_CONNECTIONS", "VIRAG_LOCK_TTL_SEC",
     "RERANKER_BASE_URL", "RERANKER_MODEL_NAME", "RERANKER_API_KEY", "RERANKER_API", "RERANKER_TIMEOUT_SEC",
     "RERANKER_BATCH_SIZE", "RERANKER_TOP_N", "RERANKER_THRESHOLD", "RERANKER_CONNECT_TIMEOUT_SEC",
     "RERANKER_MAX_CONNECTIONS", "RERANKER_MAX_CONCURRENCY", "RERANKER_MAX_RETRIES",
@@ -319,12 +319,12 @@ def test_valkey_and_coordination_defaults(monkeypatch):
 
     assert s.valkey_settings.url == "redis://valkey:6379/0"
     assert s.valkey_settings.prefix == "virag"
-    assert s.coordination_settings.process_ttl_sec == 30
+    assert s.coordination_settings.lock_ttl_sec == 60
 
 
-def test_process_ttl_has_a_floor(monkeypatch):
+def test_lock_ttl_has_a_floor(monkeypatch):
     _base_env(monkeypatch)
-    monkeypatch.setenv("VIRAG_PROCESS_TTL_SEC", "1")
+    monkeypatch.setenv("VIRAG_LOCK_TTL_SEC", "3")
 
-    with pytest.raises(SettingsError, match="VIRAG_PROCESS_TTL_SEC"):
+    with pytest.raises(SettingsError, match="VIRAG_LOCK_TTL_SEC"):
         Settings.from_env()

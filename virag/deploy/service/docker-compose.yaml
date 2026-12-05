@@ -18,7 +18,7 @@ services:
 
     restart: unless-stopped
     # Above uvicorn's --timeout-graceful-shutdown (20 s): the shutdown releases the
-    # lease, the revision job and the reconcile lead before SIGKILL.
+    # revision job and the reconcile lead before SIGKILL.
     stop_grace_period: 30s
     # Sockets are files: a request being served, a connection to a backend. virag checks
     # at startup that this covers what its settings can make it need.
@@ -121,10 +121,10 @@ services:
     image: ${VALKEY_DEPLOY_IMAGE}
     container_name: ${VALKEY_DEPLOY_CONTAINER_NAME}
 
-    # Coordination of virag processes only (leases, writers, the revision lock); no
-    # port is published — virag reaches it inside the network. valkey.conf holds the
-    # password (requirepass) and AOF, which keeps the leases and the locks across a
-    # short Valkey restart. Nothing kept there is the record of any work.
+    # Coordination of virag processes only (documents being enrolled, the revision
+    # lock, the reconcile lead); no port is published — virag reaches it inside the
+    # network. valkey.conf holds the password (requirepass) and AOF, which keeps the
+    # locks across a short Valkey restart. Nothing kept there is the record of any work.
     command: ["valkey-server", "/usr/local/etc/valkey/valkey.conf"]
     volumes:
       - ./configs/valkey.conf:/usr/local/etc/valkey/valkey.conf:ro

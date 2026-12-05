@@ -92,7 +92,7 @@ out of descriptors drops connections and logs nothing. The Compose file sets the
 ## Coordination (Valkey)
 
 Any number of virag processes — replicas, uvicorn workers — share one Valkey for their
-leases, the documents being enrolled, the revision job and the reconcile lead. See
+the documents being enrolled, the revision job and the reconcile lead. See
 [ARCHITECTURE.md](ARCHITECTURE.md) §10.
 
 | Variable | Required | Default | Meaning |
@@ -101,7 +101,7 @@ leases, the documents being enrolled, the revision job and the reconcile lead. S
 | `VALKEY_PREFIX` | no | `virag` | Prefix of every key. Deployments sharing one Valkey need distinct prefixes (or databases). |
 | `VALKEY_TIMEOUT_SEC` | no | `2` | Connect and per-command deadline (> 0); past it the call is a `503`. |
 | `VALKEY_MAX_CONNECTIONS` | no | `64` | Connection pool size (≥ 1). |
-| `VIRAG_PROCESS_TTL_SEC` | no | `30` | Lease TTL (≥ 3), renewed every third of it. A process silent this long counts as dead: its revision job, its reconcile lead and the documents it was enrolling are free to take over. Lower = faster takeover, less tolerance for a stalled event loop or a Valkey blip. A process that outlives its own lease is not stopped: it takes a new one and goes on, and what it held is the others' to take. |
+| `VIRAG_LOCK_TTL_SEC` | no | `60` | How long what a process holds — a document being enrolled, the revision job, the reconcile lead — lasts after its last renewal (≥ 4); it is renewed every quarter of that. Two things follow from it. Work whose lock went unrenewed for four fifths of it (48 s) is stopped and rolled back with a `503`: that is how long Valkey may be away before anything running is lost. And what a process that died was holding stays held that long: its document answers `409`, and no revision starts. Keep a quarter of it well above `VALKEY_TIMEOUT_SEC`. |
 
 The bulk concurrency caps (`RETRIEVER_MAX_CONCURRENCY`, `TILER_MAX_CONCURRENCY`),
 `VLM_MAX_CONCURRENCY` and `RERANKER_MAX_CONCURRENCY` are per process: N processes allow

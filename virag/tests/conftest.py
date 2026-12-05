@@ -258,8 +258,8 @@ class FakeStore:
 
 
 class FakeValkey:
-    """In-memory ValkeyStore: the same primitives with the same semantics (TTL by the
-    clock, NX / XX / IFEQ, DELIFEQ), so the real Coordinator runs on it. `down` makes
+    """In-memory ValkeyStore: the same primitives with the same semantics (NX and IFEQ
+    with a TTL by the clock, DELIFEQ), so the real Coordinator runs on it. `down` makes
     every call fail as an unreachable Valkey does."""
 
     def __init__(self):
@@ -277,11 +277,10 @@ class FakeValkey:
             return None
         return value
 
-    def expire(self, name: str) -> None:
-        """Test helper: the key runs out now (a lease nobody renewed)."""
-        self.values.pop(name, None)
-
     async def check_connection(self) -> None:
+        self._check()
+
+    async def ping(self) -> None:
         self._check()
 
     async def get(self, name):
@@ -296,34 +295,29 @@ class FakeValkey:
         self._check()
         self.values[name] = (value, None)
 
-    async def set_nx(self, name, value) -> bool:
+    async def set_nx_each(self, names, value, ttl_sec) -> list[bool]:
         self._check()
-        if self._value(name) is not None:
-            return False
-        self.values[name] = (value, None)
-        return True
+        free = [self._value(name) is None for name in names]
+        for name, is_free in zip(names, free):
+            if is_free:
+                self.values[name] = (value, time.monotonic() + ttl_sec)
+        return free
 
-    async def set_ifeq(self, name, value, expected) -> bool:
+    async def set_ifeq_each(self, names, value, expected, ttl_sec) -> list[bool]:
         self._check()
-        if self._value(name) != expected:
-            return False
-        self.values[name] = (value, None)
-        return True
+        held = [self._value(name) == expected for name in names]
+        for name, is_held in zip(names, held):
+            if is_held:
+                self.values[name] = (value, time.monotonic() + ttl_sec)
+        return held
 
-    async def set_ttl(self, name, value, ttl_sec, *, nx=False, xx=False) -> bool:
+    async def delete_ifeq_each(self, names, expected) -> list[bool]:
         self._check()
-        exists = self._value(name) is not None
-        if (nx and exists) or (xx and not exists):
-            return False
-        self.values[name] = (value, time.monotonic() + ttl_sec)
-        return True
-
-    async def exists(self, name) -> bool:
-        self._check()
-        return self._value(name) is not None
-
-    async def exists_each(self, names) -> list[bool]:
-        return [await self.exists(name) for name in names]
+        held = [self._value(name) == expected for name in names]
+        for name, is_held in zip(names, held):
+            if is_held:
+                del self.values[name]
+        return held
 
     async def get_each(self, names) -> list:
         return [await self.get(name) for name in names]
@@ -332,34 +326,33 @@ class FakeValkey:
         self._check()
         return [name for name in list(self.values) if fnmatchcase(name, pattern) and self._value(name) is not None]
 
-    async def delete(self, *names) -> None:
-        self._check()
-        for name in names:
-            self.values.pop(name, None)
-
-    async def delete_ifeq(self, name, expected) -> bool:
-        self._check()
-        if self._value(name) != expected:
-            return False
-        del self.values[name]
-        return True
-
-
     async def close(self) -> None:
         pass
 
 
-def make_coordinator(store=None, valkey=None, ttl: int = 30) -> Coordinator:
-    """A real Coordinator over FakeValkey, its lease already taken. The lease never
-    runs out by itself: a test ends it with `valkey.expire(lease_key(coordinator))`."""
+def make_coordinator(store=None, valkey=None, ttl: float = 30) -> Coordinator:
+    """A real Coordinator over FakeValkey. Nothing renews what it holds unless a test
+    runs `keep()`; a test ends a lock with `ran_out` or `stalled`."""
     valkey = valkey if valkey is not None else FakeValkey()
-    coordinator = Coordinator(valkey, store if store is not None else FakeStore(), process_ttl_sec=ttl)
-    valkey.values[lease_key(coordinator)] = (coordinator.identity, None)
-    return coordinator
+    return Coordinator(valkey, store if store is not None else FakeStore(), lock_ttl_sec=ttl)
 
 
-def lease_key(coordinator: Coordinator) -> str:
-    return f"procs:{coordinator.token}"
+def ran_out(coordinator: Coordinator) -> None:
+    """The TTL has passed with nothing renewed: what the process held is gone from
+    Valkey. It died — or it lives and has not looked yet."""
+    values = coordinator.valkey.values
+
+    for name in [name for name, (value, _) in values.items() if value == coordinator.token]:
+        del values[name]
+
+
+def stalled(coordinator: Coordinator) -> None:
+    """The process stalled past the TTL and is awake again: what it held is gone, and
+    its own clock says so."""
+    ran_out(coordinator)
+
+    for held in coordinator._all_held():
+        held.until = float("-inf")
 
 
 @dataclass(slots=True)

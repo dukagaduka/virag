@@ -16,11 +16,11 @@ from conftest import (
     FakeRetriever,
     FakeStore,
     FakeTiler,
-    lease_key,
     make_coordinator,
     make_settings,
     point_id,
     sample_tile_result,
+    stalled,
     tiler_doc,
 )
 
@@ -299,12 +299,11 @@ def test_enroll_of_a_document_being_enrolled_is_409(make_client):
     assert _held(client) == {"doc-a": other.token}                    # and it stays the other's
 
 
-def test_enroll_takes_over_a_document_of_a_dead_process(make_client):
+def test_a_document_whose_holder_died_is_enrolled_once_its_lock_ran_out(make_client):
     client, store, _, _ = _client(make_client)
     coordinator = client.app.state.coordinator
     dead = make_coordinator(store, valkey=coordinator.valkey)
-    coordinator.valkey.values["enroll:doc-a"] = (dead.token, None)
-    coordinator.valkey.expire(lease_key(dead))                        # it died mid-enroll
+    coordinator.valkey.values["enroll:doc-a"] = (dead.token, 0.0)     # it died mid-enroll, a ttl ago
 
     r = _enroll(client)
 
@@ -325,15 +324,15 @@ def test_a_failed_enroll_releases_the_document(make_client):
 
 
 def test_a_failed_enroll_that_lost_the_document_deletes_nothing(make_client):
-    """A process that stalled past its lease: another one enrolls the document meanwhile,
+    """A process that stalled past its lock: another one enrolls the document meanwhile,
     and the stale enroll's rollback must leave the points that one wrote."""
     client, store, _, _ = _client(make_client)
     coordinator = client.app.state.coordinator
     other = make_coordinator(store, valkey=coordinator.valkey)
 
     async def boom(*a, **k):
-        coordinator.valkey.expire(lease_key(coordinator))                # stalled past the lease…
-        coordinator.valkey.values["enroll:doc-a"] = (other.token, None)  # …and the doc was taken over
+        stalled(coordinator)                                             # stalled past the lock…
+        coordinator.valkey.values["enroll:doc-a"] = (other.token, None)  # …and another enrolls the doc
         raise RuntimeError("tiler lost mid-stream")
 
     store.upsert = boom
@@ -343,6 +342,65 @@ def test_a_failed_enroll_that_lost_the_document_deletes_nothing(make_client):
     assert r.status_code == 500
     assert store.deletes == ["doc-a"]                                 # the start clear; no rollback delete
     assert _held(client) == {"doc-a": other.token}
+
+
+def test_an_enroll_that_cannot_keep_its_document_is_stopped_and_rolled_back(make_client):
+    """Valkey has not answered for too long: the enroll stops while the document is still
+    its own, drops what it wrote and says when to come back."""
+    store = FakeStore()
+    coordinator = make_coordinator(store, ttl=0.2)                     # nothing renews it: Valkey is away
+    tiler = FakeTiler(result=sample_tile_result("doc-a", n_tiles=2))
+    client = make_client(store=store, coordinator=coordinator, retriever=FakeRetriever(), tiler=tiler)
+    seen = {}
+
+    async def stuck(*a, **k):
+        coordinator.valkey.down = True
+
+        try:
+            await asyncio.sleep(5)
+
+        finally:
+            seen["its own when it was stopped"] = coordinator.holds_enroll("doc-a")
+
+    store.upsert = stuck
+
+    r = _enroll(client)
+
+    assert r.status_code == 503 and r.headers["retry-after"]
+    assert "Valkey has not answered" in r.json()["error"]["message"]
+    assert seen == {"its own when it was stopped": True}
+    assert store.deletes == ["doc-a", "doc-a"]                        # the start clear, and the rollback
+    assert coordinator._held == {}
+
+
+def test_an_enroll_whose_client_went_away_is_rolled_back():
+    store, tiler = FakeStore(), FakeTiler(result=sample_tile_result("doc-a", n_tiles=2))
+    enroller = _enroller(store, tiler, batch_size=16)
+    writing = asyncio.Event()
+
+    async def stuck(*a, **k):
+        writing.set()
+        await asyncio.sleep(5)
+
+    store.upsert = stuck
+
+    async def body():
+        yield b"upload"
+
+    async def go():
+        task = asyncio.create_task(enroller.enroll(tiler.ingest_stream(body(), content_type="multipart/form-data")))
+        await writing.wait()
+        task.cancel()
+
+        try:
+            await task
+
+        except asyncio.CancelledError:
+            return "cancelled"
+
+    assert asyncio.run(go()) == "cancelled"
+    assert store.deletes == ["doc-a", "doc-a"]                        # nothing of an enroll that did not end is kept
+    assert enroller.coordinator.valkey.values == {}
 
 
 def test_enroll_that_cannot_give_the_metadata_keeps_existing_points(make_client):

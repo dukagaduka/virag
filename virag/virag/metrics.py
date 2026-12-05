@@ -79,11 +79,13 @@ BACKEND_SECONDS = Histogram("virag_backend_seconds", "Wall time of one Qdrant / 
 BACKEND_UNAVAILABLE = Counter(
     "virag_backend_unavailable_total", "Qdrant / Valkey operations that found the backend unavailable", ["backend", "op"],
 )
-LEASE_RENEW_FAILURES = Counter("virag_lease_renew_failures_total", "Heartbeats that could not renew this process's lease")
-LEASES_LOST = Counter(
-    "virag_leases_lost_total",
-    "Times this process found its lease expired (Valkey away, or the process stalled, longer than the TTL) "
-    "and went on under a new one",
+LOCK_RENEW_FAILURES = Counter(
+    "virag_lock_renew_failures_total", "Rounds in which this process could not renew what it holds: Valkey does not answer",
+)
+LOCKS_LOST = Counter(
+    "virag_locks_lost_total",
+    "Times work of this process was stopped because its lock could not be kept (Valkey away, or the process "
+    "stalled, for too long): an enroll, a reconcile batch, a revision job",
 )
 
 # --- enroll ---

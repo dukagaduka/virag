@@ -104,7 +104,7 @@ class QdrantStoreSettings(_Section):
 
 
 class ValkeySettings(_Section):
-    """Valkey: where virag processes coordinate (leases, documents being enrolled, the revision job, the reconcile lead)."""
+    """Valkey: where virag processes coordinate (documents being enrolled, the revision job, the reconcile lead)."""
 
     model_config = SettingsConfigDict(env_prefix="VALKEY_")
 
@@ -215,7 +215,7 @@ class RevisionSettings(_Section):
 class CoordinationSettings(_Section):
     model_config = SettingsConfigDict(env_prefix="VIRAG_")
 
-    process_ttl_sec: int = Field(30, ge=3)      # a process silent this long counts as dead
+    lock_ttl_sec: int = Field(60, ge=4)         # what a process holds runs out this long after its last renewal
 
 
 class LimitsSettings(_Section):

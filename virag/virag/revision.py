@@ -1,8 +1,9 @@
 """Corpus revision: index everything into a fresh collection and blue-green swap it in.
 
 One job at a time across every virag process: a job holds `revision:on` (the
-Coordinator) and any process answers its status; a second request gets 409, and a job
-whose process died is taken over by the next request.
+Coordinator) for as long as it runs, and any process answers its status; a second
+request gets 409. The job is stopped when the lock cannot be kept, and after a process
+that died the next request begins anew once its lock ran out.
 
 A revision is reconcile (`Reconciler.reconcile`) given another collection:
 
@@ -252,7 +253,9 @@ class RevisionManager:
         metrics.REVISION_RUNNING.labels(kind).set(1)
 
         try:
-            await job
+            # Stopped (LockLost) when the job cannot be kept: Valkey has not answered for too long.
+            async with self.coordinator.revising():
+                await job
 
         except asyncio.CancelledError:
             self._finish("degraded" if self._alias_moved else "failed", error="cancelled (shutdown)")
@@ -268,10 +271,11 @@ class RevisionManager:
 
             try:
                 await self.coordinator.set_status(self.status)
-                await self.coordinator.release_revision()
 
             except Exception as e:  # noqa: BLE001 - the job's own outcome is already logged
-                log.error("%s: cannot publish the outcome or release the job: %r", self.status["kind"], e)
+                log.error("%s: cannot publish the outcome: %r", self.status["kind"], e)
+
+            await self.coordinator.release_revision()
 
 
     async def _update(self, **fields) -> None:
@@ -348,9 +352,9 @@ class RevisionManager:
 
                 return
 
-            # Fencing: a process whose lease expired may already have been replaced by another.
-            if not await self.coordinator.owns_revision():
-                self._finish("failed", error="the job was lost (this process's lease expired); alias not swapped")
+            # A process that stalled past its lock may already have been replaced by another.
+            if not self.coordinator.owns_revision():
+                self._finish("failed", error="the job was lost (its lock ran out); alias not swapped")
 
                 return
 
@@ -360,11 +364,7 @@ class RevisionManager:
 
         finally:
             if not swapped:
-                try:
-                    await store.drop_collection(target)
-
-                except Exception as e:  # noqa: BLE001 - never mask the original outcome
-                    log.error("revision: cannot drop aborted build %s: %r", target, e)
+                await self._drop_build(target)
 
         # From here the job cannot fail, only fall short: the alias has moved.
         self._alias_moved = True
@@ -375,13 +375,30 @@ class RevisionManager:
         self._conclude(await self.reconciler.reconcile())
 
 
+    async def _drop_build(self, target: str) -> None:
+        """Drop the build of a job that ends without the alias moved — while the job is
+        still this process's, which a job stopped in time is. One whose lock ran out
+        under a stalled process may have been followed by another already, and that one
+        builds under the same name: the build is not this job's to drop. What is left
+        then, the next revision drops as it starts."""
+        try:
+            if self.coordinator.owns_revision():
+                await self.store.drop_collection(target)
+
+            else:
+                log.warning("revision: the job was lost; its build %s is left to the job that came after, or to the next revision", target)
+
+        except Exception as e:  # noqa: BLE001 - never mask the original outcome
+            log.error("revision: cannot drop aborted build %s: %r", target, e)
+
+
     async def _rollback(self, abandoned: str, restored: str) -> None:
         store = self.store
 
         await self._update(collection=restored, abandoned=abandoned, phase="repointing")
 
-        if not await self.coordinator.owns_revision():
-            self._finish("failed", error="the job was lost (this process's lease expired); alias not repointed")
+        if not self.coordinator.owns_revision():
+            self._finish("failed", error="the job was lost (its lock ran out); alias not repointed")
 
             return
 

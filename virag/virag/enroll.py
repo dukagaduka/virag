@@ -21,9 +21,11 @@ A document whose ingest fails right after `Begin` may be gone from the tiler bef
 metadata is patched; the enroll then ends with what the stream failed with, not with the
 patch that found no document.
 
-A stream that fails or ends without `Committed` rolls the document back out of Qdrant —
-only while the document is still this process's: a process that stalled past its lease
-may find another enroll writing it already. Nothing records the failure: a new document
+A stream that fails or ends without `Committed` rolls the document back out of Qdrant,
+and so does an enroll that is stopped: its client went away, or its hold on the
+document could not be kept (`LockLost` — Valkey has not answered for too long). The
+rollback runs only while the document is still this process's: a process that stalled
+past its lock may find another enroll writing it already. Nothing records the failure: a new document
 the tiler drops itself when its ingest ends without a commit, and one the tiler holds
 is found unindexed by the next reconcile pass, which indexes it from the stored tiles.
 An enroll cut short by the death of its process leaves points nobody marked — unseen by
@@ -177,7 +179,8 @@ class Enroller:
 
                     await self._follow_the_alias(TilerDoc(doc_id, begin.doc_type, committed.tile_count, begin.render_version), collection)
 
-                except Exception:
+                except (Exception, asyncio.CancelledError):
+                    # Stopped counts as failed: nothing of an enroll that did not end is kept.
                     await self._rollback(doc_id, collection)
                     raise
 
@@ -274,7 +277,7 @@ class Enroller:
         """Drop the document's points after a failed write — unless the document is no
         longer this process's. Never masks the failure being handled."""
         try:
-            if not await self.coordinator.holds_enroll(doc_id):
+            if not self.coordinator.holds_enroll(doc_id):
                 log.error("rollback skipped: doc_id=%s is no longer this process's to write", doc_id)
 
                 return

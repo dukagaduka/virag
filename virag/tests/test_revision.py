@@ -17,7 +17,7 @@ from virag.settings import EnrollSettings, RevisionSettings
 
 from fastapi.testclient import TestClient
 
-from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, build_app, lease_key, make_coordinator
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, tiler_doc as _doc, build_app, make_coordinator, ran_out, stalled
 
 
 def _manager(store, tiler, coordinator=None, binding=None):
@@ -204,21 +204,45 @@ def test_revision_with_failed_docs_does_not_swap():
     assert store.dropped == ["c__v2"]                                   # aborted build removed
 
 
-def test_revision_that_lost_its_lease_does_not_swap():
+def test_revision_that_lost_its_job_does_not_swap_and_leaves_the_build_alone():
+    """Its process stalled past the lock: another job may have come after by then, and
+    it builds under the same name — a job that is nobody's must not drop that build."""
     store, tiler = FakeStore(), FakeTiler()
     tiler.stored = [_doc("a", 1)]
     manager = _manager(store, tiler)
 
-    async def lease_runs_out():
-        manager.coordinator.valkey.expire(lease_key(manager.coordinator))
+    async def the_lock_runs_out():
+        stalled(manager.coordinator)
 
-    store.on_build = lease_runs_out
+    store.on_build = the_lock_runs_out
 
     status = _run_job(manager, manager.start)
 
     assert status["state"] == "failed" and "lost" in status["error"]
     assert not hasattr(store, "swapped_to")
+    assert store.dropped == []                                          # the next revision drops what is left
+
+
+def test_a_revision_that_cannot_keep_its_job_is_stopped_and_drops_its_build():
+    """Valkey has not answered for too long: the job stops while it is still this
+    process's — so the build is its own to drop."""
+    store, tiler = FakeStore(), FakeTiler()
+    tiler.stored = [_doc("a", 1)]
+    coordinator = make_coordinator(store, ttl=0.2)                      # nothing renews it: Valkey is away
+    manager = _manager(store, tiler, coordinator)
+
+    async def valkey_goes_away():
+        coordinator.valkey.down = True
+        await asyncio.sleep(5)
+
+    tiler.docs = valkey_goes_away                                       # while the build's first pass lists the tiler
+
+    status = _run_job(manager, manager.start)
+
+    assert status["state"] == "failed" and "Valkey has not answered" in status["error"]
+    assert not hasattr(store, "swapped_to")
     assert store.dropped == ["c__v2"]
+    assert coordinator._held == {}                                      # and the job is let go of
 
 
 def test_second_job_is_rejected_while_running():
@@ -263,7 +287,7 @@ def test_job_of_another_live_process_is_reported_not_repeated():
     assert status["kind"] == "revision" and status["owner"]["token"] == first.coordinator.token
 
 
-def test_job_of_a_dead_process_is_reported_lost_and_taken_over():
+def test_job_of_a_dead_process_is_reported_lost_and_a_new_one_starts():
     store, tiler = FakeStore(), FakeTiler()
     tiler.stored = [_doc("a", 1)]
     dead = make_coordinator(store)
@@ -272,7 +296,7 @@ def test_job_of_a_dead_process_is_reported_lost_and_taken_over():
     async def go():
         await dead.acquire_revision()
         await dead.set_status({"kind": "revision", "state": "running", "owner": dead.identity})
-        dead.valkey.expire(lease_key(dead))                             # its process was killed
+        ran_out(dead)                                                   # its process was killed, a ttl ago
 
         lost = await manager.get_status()
 
@@ -472,9 +496,7 @@ def _left_running(store, tiler, **status):
     """A job its process left `running` and died; returns the manager of another, live process."""
     dead = make_coordinator(store)
     valkey = dead.valkey
-    valkey.values[REVISION_ON] = (dead.token, None)
     valkey.values[REVISION_STATUS] = ({"state": "running", "owner": dead.identity, **status}, None)
-    valkey.expire(lease_key(dead))
 
     return _manager(store, tiler, make_coordinator(store, valkey=valkey))
 
@@ -489,7 +511,7 @@ def test_a_job_whose_process_died_reads_by_whether_its_alias_had_moved():
     assert asyncio.run(after.get_status())["state"] == "degraded"       # served already; a pass indexes the rest
 
 
-def test_a_new_job_takes_over_from_a_dead_one():
+def test_a_new_job_starts_after_a_dead_one():
     store, tiler = FakeStore(), FakeTiler()
     tiler.stored = [_doc("a", 1)]
     manager = _left_running(store, tiler, kind="revision", collection="c__v2", phase="building")

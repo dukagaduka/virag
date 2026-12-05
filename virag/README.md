@@ -82,7 +82,7 @@ virag/
   binding.py         the collection ↔ tiler volume binding
   reconcile.py       Reconciler: Qdrant ⊆ Tiler self-repair (startup + periodic, in the leading process): the invariant, abandoned enrolls
   revision.py        /revision re-embed and /revision/rollback jobs
-  coordination.py    Coordinator: process leases, documents being enrolled + journal, revision lock/status, reconcile lead
+  coordination.py    Coordinator: locks with a TTL — documents being enrolled, revision lock/status, reconcile lead
   enroll.py          Enroller: a tile stream of the tiler → a document's points; the flat re-embed of a revision's build
   rag.py             Rag: the tiles a question is answered from — the `rag` field, retrieval, integrity check, rerank, injection
   errors.py          ApiError, its factories by status + the uniform {"error": {...}} envelope

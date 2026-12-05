@@ -166,14 +166,13 @@ async def lifespan(app: FastAPI):
         binding = Binding(store, tiler, retriever, signature_threshold=settings.retriever_settings.signature_threshold)
         render_version = await binding.enforce()
 
-        # This process's lease: everything it holds cluster-wide hangs on it. The
-        # heartbeat is cancelled after the jobs below, and the lease handed back last.
-        coordinator = Coordinator(valkey, store, process_ttl_sec=settings.coordination_settings.process_ttl_sec)
-        await coordinator.register()
+        # What this process holds cluster-wide is kept by this task. It is cancelled
+        # after the jobs below, and what is still held is released last.
+        coordinator = Coordinator(valkey, store, lock_ttl_sec=settings.coordination_settings.lock_ttl_sec)
         stack.push_async_callback(coordinator.close)
 
-        heartbeat_task = asyncio.create_task(coordinator.heartbeat())
-        stack.push_async_callback(cancel, heartbeat_task)
+        keeper = asyncio.create_task(coordinator.keep())
+        stack.push_async_callback(cancel, keeper)
 
         enroller = Enroller(store, coordinator, tiler, retriever, settings.enroll_settings)
         reconciler = Reconciler(store, coordinator, tiler, enroller, binding)

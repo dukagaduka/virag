@@ -38,46 +38,46 @@ def _run(check):
 
 
 @needs_valkey
-def test_set_nx_and_ifeq_are_compare_and_set():
+def test_a_name_is_set_only_while_free_and_kept_only_by_its_holder():
     async def check(store):
         return (
-            await store.set_nx("k", "a"),
-            await store.set_nx("k", "b"),                               # taken
-            await store.set_ifeq("k", "c", "b"),                        # not holding b
-            await store.set_ifeq("k", "c", "a"),
-            await store.get("k"),
+            await store.set_nx_each(["a", "b"], "mine", 30),
+            await store.set_nx_each(["b", "c"], "theirs", 30),          # b is taken
+            await store.set_ifeq_each(["a", "b", "c", "missing"], "mine", "mine", 30),
+            await store.get_each(["a", "b", "c", "missing"]),
+            await store.set_nx_each([], "mine", 30),
         )
 
-    assert _run(check) == (True, False, False, True, "c")
+    assert _run(check) == (
+        [True, True],
+        [False, True],
+        [True, True, False, False],                                     # another's is not kept, nor made
+        ["mine", "mine", "theirs", None],
+        [],
+    )
 
 
 @needs_valkey
 def test_delete_ifeq_spares_another_holder():
     async def check(store):
-        await store.set_nx("k", "mine")
-        spared = await store.delete_ifeq("k", "theirs")
-        deleted = await store.delete_ifeq("k", "mine")
+        await store.set_nx_each(["mine", "theirs"], "me", 30)
+        await store.set_ifeq_each(["theirs"], "them", "me", 30)
 
-        return spared, deleted, await store.exists("k")
+        return await store.delete_ifeq_each(["mine", "theirs", "missing"], "me"), await store.get_each(["mine", "theirs"])
 
-    assert _run(check) == (False, True, False)
+    assert _run(check) == ([True, False, False], [None, "them"])
 
 
 @needs_valkey
-def test_an_expired_lease_is_never_renewed_back():
+def test_what_is_kept_lives_on_and_what_ran_out_never_comes_back():
     async def check(store):
-        await store.set_ttl("lease", {"pid": 1}, 0.05, nx=True)
-        renewed = await store.set_ttl("lease", {"pid": 1}, 30, xx=True)
-        await asyncio.sleep(0.1)                                        # 0.05 s TTL, renewed to 30 s
-        still = await store.exists("lease")
+        await store.set_nx_each(["kept", "gone"], "me", 0.05)
+        kept = await store.set_ifeq_each(["kept"], "me", "me", 30)
+        await asyncio.sleep(0.1)                                        # the 0.05 s ttl has passed
 
-        await store.set_ttl("gone", {"pid": 2}, 0.05, nx=True)
-        await asyncio.sleep(0.1)
-        revived = await store.set_ttl("gone", {"pid": 2}, 30, xx=True)
+        return kept, await store.set_ifeq_each(["kept", "gone"], "me", "me", 30), await store.get_each(["kept", "gone"])
 
-        return renewed, still, revived, await store.exists("gone")
-
-    assert _run(check) == (True, True, False, False)
+    assert _run(check) == ([True], [True, False], ["me", None])
 
 
 @needs_valkey
@@ -85,23 +85,16 @@ def test_json_round_trip():
     async def check(store):
         await store.set_json("status", {"state": "running", "n": 1})
 
-        return (
-            await store.get_json("status"),
-            await store.exists_each(["status", "missing"]),
-        )
+        return await store.get_json("status"), await store.get_json("missing")
 
-    assert _run(check) == (
-        {"state": "running", "n": 1},
-        [True, False],
-    )
+    assert _run(check) == ({"state": "running", "n": 1}, None)
 
 
 @needs_valkey
 def test_names_are_listed_by_pattern_and_read_in_one_trip():
     async def check(store):
-        await store.set_nx("enroll:a", "t1")
-        await store.set_nx("enroll:b", "t2")
-        await store.set_nx("revision:on", "t1")
+        await store.set_nx_each(["enroll:a", "revision:on"], "t1", 30)
+        await store.set_nx_each(["enroll:b"], "t2", 30)
 
         names = sorted(await store.names("enroll:*"))
 

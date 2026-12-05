@@ -222,8 +222,8 @@ which has to cover the upstream's longest silence.
   the build is stamped with the signature of the retriever that made it. A process
   that was refusing looks at the collection again on every refused request, so it goes
   on by itself once the collection is rebuilt, here or in another process.
-- **Lease** — the process takes its lease in Valkey and starts the heartbeat that
-  renews it (§10).
+- **Locks** — the process starts the task that renews whatever it holds in Valkey
+  (§10).
 - **Upkeep** — before serving, a process runs one reconcile pass over the serving
   collection (`Reconciler.run`, in the process leading reconcile): whatever an earlier
   crash left — an enroll cut short, a job stopped after its alias move — is found by
@@ -243,8 +243,8 @@ bare liveness probe (the `HEALTHCHECK`).
 
 Shutdown runs the same stack in reverse: the periodic reconcile and this process's
 revision job are cancelled (the job publishes `failed: cancelled (shutdown)` and
-releases the lock), the heartbeat stops, the reconcile lead and the lease are handed
-back, then the clients close. uvicorn's `--timeout-graceful-shutdown` keeps a long
+releases the lock), the renewals stop, the reconcile lead is handed back, then the
+clients close. uvicorn's `--timeout-graceful-shutdown` keeps a long
 open stream from holding this past compose's `stop_grace_period`.
 
 ## 8. Enrollment & the Qdrant ⊆ Tiler invariant
@@ -281,7 +281,8 @@ documents enroll fully.
   all the same is skipped by the chat.
 - **One enroll of a document at a time.** At `begin` — the first moment the `doc_id` is
   known — the enroll takes the document: the key `enroll:<doc_id>` in Valkey, holding
-  its process's token (`Coordinator.enrolling`, §10), released when the enroll ends. A
+  its process's token and renewed for as long as the enroll runs
+  (`Coordinator.enrolling`, §10), released when it ends. A
   second enroll of the same document answers `409 ENROLL_IN_PROGRESS` and touches
   nothing; a reconcile pass leaves a held document to its enroll. So the
   points of a document are written, and rolled back, by one request only.
@@ -293,9 +294,11 @@ documents enroll fully.
   its ingest; one it holds is found unindexed by the next reconcile pass and indexed
   from the stored tiles. When the patch finds no document — the tiler dropped it, its
   ingest having failed right after `Begin` — the enroll answers with what the stream
-  ended with, not with the patch. Before the rollback delete the enroll checks the
-  document is still its own (fencing): a process that stalled past its lease may find
-  another enroll writing it already.
+  ended with, not with the patch. An enroll that is stopped is rolled back the same
+  way: its client went away, or Valkey has not answered for so long that the document
+  could not be kept (`503`, §10). Before the rollback delete the enroll checks the
+  document is still its own: a process that stalled past its lock may find another
+  enroll writing it already.
 - **One collection per write.** Taking the document also pins the enroll to the physical
   collection the alias resolves to then; every upsert and the rollback delete go there.
   A revision swapping the alias meanwhile never splits a document across two
@@ -373,8 +376,10 @@ during the one before, less each time; at most `RevisionManager.BUILD_PASSES` (5
 that under a steady stream of enrolls the build is swapped in as it is; abort without a
 swap (dropping the build) if docs still fail, or if a pass refused the build — the
 tiler's render or the retriever changed under it; abort likewise if the tiler's
-`render_version` changed since; check the job is still this process's (fencing: a
-process whose lease expired may have been replaced); swap the alias, keeping the
+`render_version` changed since; check the job is still this process's (a process that
+stalled past its lock may have been followed by another job — such a job ends without
+the swap and leaves the build where it is: the job after it builds under the same
+name); swap the alias, keeping the
 replaced collection as the rollback target; run a reconcile pass over the collection now
 serving — whatever was enrolled into the old one since the build's last pass is in the
 tiler and not here, and is indexed. New writes are never mirrored into the build, and
@@ -422,95 +427,95 @@ Chat needs nothing shared: it reads through the Qdrant alias and the tiler. Thre
 do, and they live in Valkey, behind the **`Coordinator`** (`coordination.py`); Qdrant
 stays the source of truth for the collections — the alias is the one atomic pointer to
 the serving collection, resolved afresh wherever it matters — and the tiler for the
-corpus. Valkey holds only who is alive and who holds what, never what was done:
+corpus. Valkey holds only who holds what, never what was done:
 
 1. the revision / rollback job — one at a time, its status readable from any process;
 2. the documents being enrolled, or held by a reconcile pass — one writer of a
    document's points at a time; they are also what the job waits for after a swap;
 3. the reconcile pass over the serving collection — one per interval across the cluster.
 
-**Leases.** Every process holds one key with a TTL, `procs:<token>`
-(`VIRAG_PROCESS_TTL_SEC`, 30 s), renewed every ttl/3 with `SET XX` — only while it still
-exists, so an expired lease never comes back: a dead token stays dead.
+**A lock** is one key, and they are all alike: the *name* says what is locked, the
+*value* is the token of the process that took it, and it has a TTL
+(`VIRAG_LOCK_TTL_SEC`, 60 s). It is taken with `SET NX`. The process renews everything
+it holds every quarter of the TTL, in one round trip, with `SET IFEQ <own token>` —
+only while the key is still its own, so a lock that ran out never comes back. It is
+released with `DELIFEQ <own token>`, which never removes another holder's key. A
+process that dies releases nothing and has nothing taken from it: its locks run out by
+themselves, a TTL at most after its last renewal.
 
-**What a process holds** is one key each, and they are all alike: the *name* says what
-is held, the *value* is the holder's token, and there is no TTL. It is taken with
-`SET NX`; once the holder's lease is gone it is free and is taken over with
-`SET IFEQ <dead token>`, so of two processes racing for it exactly one wins; it is
-released with `DELIFEQ <own token>`, which never removes another holder's key. Before
-an irreversible step the holder checks the key is still its own and its lease alive
-(fencing). On a graceful shutdown a process hands the lease back, so nobody waits out
-the TTL.
+**Work runs under its lock and does not outlive it.** A process knows by its own clock
+until when a lock is its own for sure: the TTL after the last renewal Valkey answered.
+Work whose lock went unrenewed for four fifths of the TTL — three renewals unanswered:
+Valkey is away — is stopped right there, while the lock still holds (`LockLost`, a
+`503`; `virag_locks_lost_total`). The last fifth is for cleaning up under the lock: an
+enroll drops the points it wrote, a revision its build, a reconcile pass ends where it
+is. So nothing is ever done under a lock that may be another's — with one exception
+nothing can close: a process stalled whole (its event loop, its VM) for longer than
+the TTL cannot stop itself in time. It finds out the moment it runs again — the lock's
+time has passed by its own clock, or the next renewal finds the key gone or another's —
+and its work is stopped at once and cleans nothing up, since what it would touch may
+be another's by now; the alias is not moved and no collection dropped without looking
+at that clock first. What such a process may still have written is the same points of
+the same documents, and the reconcile pass looks at the result.
 
-**A process that finds its own lease expired** — its event loop stalled, or Valkey was
-gone, longer than the TTL — does not stop: an outage of Valkey would stop every process
-at once, and none of them needs Valkey to answer a chat. It takes a lease under a new
-token and goes on (`lease: … expired … going on under …`, `virag_leases_lost_total`).
-The others already count the old token dead and may have taken what it held; the
-process itself holds it no more — its keys carry the old token, and holding is asked by
-the token of today — so a job of its own fails at its next fencing check and the
-rollback of its own enroll deletes nothing. The process does not look for "what used to
-be mine" in Valkey, and could not tell: a key with a dead token looks the same whoever
-that was. It only remembers, in memory, which token it took each thing with, so that
-when the work under it ends the key is removed if it is still there under that token,
-and left alone if another process has taken it over.
-What two processes may then both write for a moment is the same points of the same
-document, and the reconcile pass looks at the result.
-
-**Released late.** A key a process is done with while Valkey is away cannot be released
-then, and its holder is alive: nobody could take it over. The process remembers such
-keys, with the token they were taken with, and its heartbeat releases them as soon as
-Valkey answers.
+An outage of Valkey shorter than four fifths of the TTL stops nothing: the renewals
+that follow pick up where they left. A lock Valkey cannot be told to release, being
+away, runs out by itself.
 
 | Key (under `VALKEY_PREFIX`) | Holds |
 |---|---|
-| `procs:<token>` | the lease: `{host, pid, started_at}`, with the TTL |
-| `enroll:<doc_id>` | the token of the process enrolling this document |
-| `revision:on` | the token of the process running the revision / rollback |
-| `reconcile:on` | the token of the reconcile leader |
-| `revision:status` | the job status, with its `owner` |
+| `enroll:<doc_id>` | the token of the process enrolling this document, with the TTL |
+| `revision:on` | the token of the process running the revision / rollback, with the TTL |
+| `reconcile:on` | the token of the reconcile leader, with the TTL |
+| `revision:status` | the job status, with its `owner`; no TTL |
 
 **Rules.**
 
-- *Job.* `SET revision:on <mine> NX`; if it is held, the holder's lease decides: alive
-  → `409` with its status; dead → `SET IFEQ` takes it over (the new job starts from
-  scratch; a leftover build is dropped). The status is published only while the job is
-  still this process's; a `running` status whose owner's lease is gone reads as
-  `failed: owner lost` — or `degraded` when the collection it names is the one serving:
-  the alias had moved. Before the swap (or the rollback's repoint) the job checks it
-  still holds `revision:on` and its lease — the fencing that keeps a replaced process
-  from swapping. On the way out it publishes the outcome and `DELIFEQ`s the lock.
-- *Enrolls.* An enroll takes its document (`enroll:<doc_id>`; held by a live process →
-  `409 ENROLL_IN_PROGRESS`), then resolves the alias, and writes that collection to the
+- *Job.* `SET revision:on <mine> NX`; held → `409` with the status of the job holding
+  it. The job runs under the lock (`Coordinator.revising`) and is stopped when it
+  cannot be kept. The status is published only while the job is still this process's;
+  a `running` status whose owner no longer holds `revision:on` — its process died, or
+  could not tell Valkey how it ended — reads as `failed: owner lost`, or `degraded`
+  when the collection it names is the one serving: the alias had moved. Before the
+  swap (or the rollback's repoint) the job looks at its lock's clock. A job that ends
+  without the swap drops its build only while it is still this process's: lost, the
+  build under that name may be the next job's already, and the next revision drops
+  what is left as it starts. On the way out it publishes the outcome and `DELIFEQ`s
+  the lock.
+- *Enrolls.* An enroll takes its document (`enroll:<doc_id>`; held → `409
+  ENROLL_IN_PROGRESS`), then resolves the alias, and writes that collection to the
   end. Before it answers it resolves the alias again, and indexes its document into the
   collection now serving if a job moved it meanwhile — so which collection an enroll
   writes is not kept in Valkey, and a revision waits for no enroll.
 - *A reconcile pass* over the serving collection takes the documents it is about to
   write or delete the same way, a batch at a time (`Coordinator.holding`), and looks at
-  them again once they are held: one a live process holds is left to that enroll, and an
+  them again once they are held: one held already is left to its enroll, and an
   enroll that arrives meanwhile is refused until the batch is done. A pass over a build
   takes nothing — nobody else reads or writes it.
 - *Drain.* A rollback drops the collection it abandoned, and an enroll that resolved
   that collection before the repoint may still be writing into it. So after the repoint
   the job notes the documents being enrolled and polls until those enrolls are over
-  (`VIRAG_REVISION_DRAIN_TIMEOUT_SEC` at most), then drops it. Documents held by dead
-  processes are ignored and their keys dropped.
+  (`VIRAG_REVISION_DRAIN_TIMEOUT_SEC` at most), then drops it. The documents of a
+  process that died are waited for no longer than their locks last.
 - *Reconcile lead.* Each tick, every process: lead already → run; `reconcile:on` free →
-  `SET NX`; leader dead → `SET IFEQ`; else skip. The lead stays while the leader lives
-  and moves within one TTL plus one interval after it dies.
+  `SET NX`; else skip. The lead is renewed while the leader lives and is free within
+  one TTL after it dies; the next process to tick takes it.
 
 **Failure modes.** A process killed outright loses its in-flight requests (the client
-retries, on another process); `restart` brings it back under a new token. The documents it was
-enrolling are free once its lease is gone, and what it left of them — points nobody
-marked — is the next reconcile pass's to redo; a job it ran reads as `owner lost`: with the
-alias untouched it failed, and the next `POST /revision` takes over; with the alias
-moved it is `degraded`, and the reconcile pass indexes what the collection may lack (§9). Valkey unreachable: chat keeps serving, enroll answers `503 NOT_READY`, a job
-fails at its next step without swapping, reconcile skips its pass, `/ready` stays `200`
-and names Valkey; an enroll already running goes on and answers. When Valkey is back,
-a process whose lease outlived the outage carries on as if nothing happened, and one
-whose lease did not takes a new one — nobody restarts, however long it was. Nothing in
-Valkey is the record of any work: what is indexed is read from Qdrant and what there is
-to index from the tiler, so a Valkey that comes back empty costs only the locks.
+retries, on another process). The documents it was enrolling answer `409` until their
+locks run out — a TTL at most — and what it left of them, points nobody marked, is the
+next reconcile pass's to redo; a job it ran reads as `owner lost`: with the alias
+untouched it failed, and `POST /revision` starts anew once its lock ran out; with the
+alias moved it is `degraded`, and the reconcile pass indexes what the collection may
+lack (§9). Valkey unreachable: chat keeps serving, `/ready` stays `200` and names
+Valkey; a new enroll or job answers `503 NOT_READY` at once, having nothing to take;
+reconcile skips its pass. Work already running goes on for as long as its lock is its
+own for sure — four fifths of the TTL, 48 s by default — and ends as it would have if
+Valkey comes back by then; otherwise it is stopped and rolled back as above, and its
+client told to come back (`503`). Nobody restarts, however long the outage: when
+Valkey answers again, requests are served as before. Nothing in Valkey is the record
+of any work: what is indexed is read from Qdrant and what there is to index from the
+tiler, so a Valkey that comes back empty costs only the locks.
 
 An upstream that vanishes without closing its connections (its host or the network went
 down) is noticed in about 25 s (TCP keepalive, §6): the enroll reading its stream fails,
@@ -524,10 +529,10 @@ and until then that document cannot be enrolled again — the tiler answers
 
 ```
 virag/
-  main.py            # app, lifespan (clients, dependency checks, binding, lease, reconcile, render_version check), router order
+  main.py            # app, lifespan (clients, dependency checks, binding, locks, reconcile, render_version check), router order
   settings.py        # pydantic-settings sections: every env var, its default and bounds
   binding.py         # Binding: the collection ↔ the tiler's volume, its render_version, the retriever's signature
-  coordination.py    # Coordinator: leases, documents being enrolled or held by a reconcile pass, drain, the revision job, the reconcile lead
+  coordination.py    # Coordinator: locks with a TTL, documents being enrolled or held by a reconcile pass, drain, the revision job, the reconcile lead
   enroll.py          # Enroller: the writer of points — the tile stream of an ingest → a document's points; the bulk writer of a reconcile pass
   readiness.py       # Readiness: what the backends answer right now, for /ready
   reconcile.py       # Reconciler: one pass makes a collection hold exactly what the tiler holds — the periodic pass, a revision's build, the pass after an alias move

@@ -15,6 +15,7 @@ from prometheus_client import REGISTRY
 from virag.clients.http_service import HttpService
 from virag.clients.tiler_client import Begin, TilerClient
 from virag.clients.vlm_client import VLMClient
+from virag.coordination import LockLost
 from virag.enroll import Enroller
 from virag.errors import ApiError
 from virag.reconcile import Reconciler
@@ -301,31 +302,28 @@ def test_a_backend_operation_is_timed_and_its_outage_counted(monkeypatch):
             asyncio.run(store.query([0.0] * 4))
 
 
-def test_a_heartbeat_that_cannot_renew_is_counted(monkeypatch):
-    coordinator = make_coordinator(ttl=0.03)
-    before = value("virag_lease_renew_failures_total")
+def test_a_round_of_renewals_valkey_does_not_answer_is_counted():
+    coordinator = make_coordinator(ttl=0.08)
 
     async def go():
+        assert await coordinator.lead_reconcile()
         coordinator.valkey.down = True
-        task = asyncio.create_task(coordinator.heartbeat())
-        await asyncio.sleep(0.05)
+        task = asyncio.create_task(coordinator.keep())
+        await asyncio.sleep(0.03)                                       # one round, at a quarter of the ttl
         task.cancel()
 
-    asyncio.run(go())
+    with grown("virag_lock_renew_failures_total"):
+        asyncio.run(go())
 
-    assert value("virag_lease_renew_failures_total") > before
 
-
-def test_a_lease_found_expired_is_counted():
-    coordinator = make_coordinator(ttl=0.03)
+def test_work_stopped_because_its_lock_could_not_be_kept_is_counted():
+    coordinator = make_coordinator(ttl=0.05)                            # nothing renews it
 
     async def go():
-        coordinator.valkey.expire(f"procs:{coordinator.token}")
-        task = asyncio.create_task(coordinator.heartbeat())
-        await asyncio.sleep(0.05)
-        task.cancel()
+        async with coordinator.enrolling("doc"):
+            await asyncio.sleep(1)
 
-    with grown("virag_leases_lost_total"):
+    with grown("virag_locks_lost_total"), pytest.raises(LockLost):
         asyncio.run(go())
 
 
