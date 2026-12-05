@@ -444,11 +444,11 @@ class FakeTiler:
 class FakeVLMResponse:
     """Minimal stand-in for the buffered upstream response used by _complete_response."""
 
-    def __init__(self, status_code=200, json_body=None, content=b"", content_type="application/json"):
+    def __init__(self, status_code=200, json_body=None, content=b"", content_type="application/json", headers=None):
         self.status_code = status_code
         self._json = json_body
         self.content = content if json_body is None else _json_bytes(json_body)
-        self.headers = {"content-type": content_type}
+        self.headers = {"content-type": content_type, **(headers or {})}
 
     def json(self):
         if self._json is None:
@@ -458,10 +458,10 @@ class FakeVLMResponse:
 
 class FakeStreamResponse:
 
-    def __init__(self, chunks: list[bytes], status_code=200, content_type="text/event-stream"):
+    def __init__(self, chunks: list[bytes], status_code=200, content_type="text/event-stream", headers=None):
         self._chunks = chunks
         self.status_code = status_code
-        self.headers = {"content-type": content_type}
+        self.headers = {"content-type": content_type, **(headers or {})}
 
     async def aiter_bytes(self):
         for chunk in self._chunks:
@@ -473,9 +473,10 @@ class FakeStreamResponse:
 
 class FakeVLM:
 
-    def __init__(self, complete_response=None, stream_chunks=None):
+    def __init__(self, complete_response=None, stream_chunks=None, stream_response=None):
         self._complete = complete_response or FakeVLMResponse(json_body={"choices": [{"index": 0}]})
         self._stream_chunks = stream_chunks or [b"data: {\"choices\":[]}\n\n", b"data: [DONE]\n\n"]
+        self._stream = stream_response
         self.complete_bodies: list[dict] = []
         self.stream_bodies: list[dict] = []
 
@@ -486,7 +487,7 @@ class FakeVLM:
     @asynccontextmanager
     async def stream(self, body: dict):
         self.stream_bodies.append(body)
-        yield FakeStreamResponse(self._stream_chunks)
+        yield self._stream or FakeStreamResponse(self._stream_chunks)
 
 
 def _json_bytes(obj) -> bytes:

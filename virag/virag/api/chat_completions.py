@@ -14,7 +14,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response, StreamingResponse
 
 from virag import metrics
-from virag.errors import unprocessable
+from virag.clients.http_service import HttpService
+from virag.errors import ApiError, unprocessable
 from virag.responses import OrjsonResponse
 
 
@@ -68,7 +69,7 @@ async def _complete_response(vlm, body: dict, sources: list[dict] | None) -> Res
         except ValueError:
             pass
 
-    return Response(content=response.content, status_code=response.status_code, media_type=media_type)
+    return _passed_on(response, response.content, media_type)
 
 
 async def _stream_response(vlm, body: dict, sources: list[dict] | None) -> Response:
@@ -82,7 +83,7 @@ async def _stream_response(vlm, body: dict, sources: list[dict] | None) -> Respo
         content = await response.aread()
         await stack.aclose()
 
-        return Response(content=content, status_code=response.status_code, media_type=media_type)
+        return _passed_on(response, content, media_type)
 
     async def generate():
         first = True
@@ -107,6 +108,19 @@ async def _stream_response(vlm, body: dict, sources: list[dict] | None) -> Respo
             await stack.aclose()
 
     return StreamingResponse(generate(), status_code=200, media_type=media_type)
+
+
+def _passed_on(response, content: bytes, media_type: str) -> Response:
+    """The upstream's answer as it is, an error too. It says when to come back if the
+    upstream did — and a 503 always does, like every 503 of virag's own."""
+    wait = HttpService.told_to_wait(response)
+
+    if wait is None and response.status_code == 503:
+        wait = ApiError.RETRY_AFTER_SEC
+
+    headers = {"Retry-After": str(wait)} if wait is not None else None
+
+    return Response(content=content, status_code=response.status_code, media_type=media_type, headers=headers)
 
 
 # The line an OpenAI-compatible stream ends with.

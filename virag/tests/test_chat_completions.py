@@ -8,7 +8,7 @@ import pytest
 
 from virag.errors import ApiError, bad_gateway, unprocessable
 
-from conftest import FakeBinding, FakeRetriever, FakeStore, FakeTiler, FakeVLM, hit_for
+from conftest import FakeBinding, FakeRetriever, FakeStore, FakeStreamResponse, FakeTiler, FakeVLM, FakeVLMResponse, hit_for
 
 
 def _rag_store():
@@ -219,6 +219,30 @@ def test_rag_tile_refused_by_the_tiler_is_skipped(make_client):
 
     assert r.status_code == 200
     assert vlm.complete_bodies[0]["messages"][-1]["content"] == "q"
+
+
+@pytest.mark.parametrize("status, named, told", [
+    (503, None, "5"),                                                   # a 503 always says when to come back
+    (503, "40", "40"),                                                  # the model's own word, when it has one
+    (429, "7", "7"),
+    (429, None, None),
+    (400, None, None),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_error_of_the_vlm_is_passed_on_as_it_is_and_says_when_to_come_back(make_client, status, named, told, stream):
+    said = b'{"error":{"message":"the model is loading","type":"upstream"}}'
+    headers = {"retry-after": named} if named is not None else {}
+
+    vlm = FakeVLM(
+        complete_response=FakeVLMResponse(status_code=status, content=said, headers=headers),
+        stream_response=FakeStreamResponse([said], status_code=status, content_type="application/json", headers=headers),
+    )
+    client = make_client(vlm=vlm, store=FakeStore(), retriever=FakeRetriever(), tiler=FakeTiler())
+
+    r = client.post("/v1/chat/completions", json={"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": stream})
+
+    assert r.status_code == status and r.content == said
+    assert r.headers.get("retry-after") == told
 
 
 def test_rag_without_query_text_is_422(make_client):

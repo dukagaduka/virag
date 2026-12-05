@@ -389,7 +389,7 @@ class HttpService(ABC):
         if cls.transient(response.status_code):
             return not_ready(
                 f"Upstream {url} failed during {action}",
-                retry_after=cls._told_to_wait(response),
+                retry_after=cls.told_to_wait(response),
                 **cls._upstream_details(response),
             )
 
@@ -397,7 +397,7 @@ class HttpService(ABC):
 
 
     @staticmethod
-    def _told_to_wait(response: httpx2.Response) -> int | None:
+    def told_to_wait(response: httpx2.Response) -> int | None:
         """The upstream's own Retry-After in whole seconds (at most five minutes), if it
         named one: it knows how long it will be away — the tiler during its revision, say."""
         try:

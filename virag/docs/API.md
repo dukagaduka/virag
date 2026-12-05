@@ -323,7 +323,10 @@ Every error uses one shape:
 
 Every `503` carries `Retry-After` (seconds): 1 for `OVERLOADED`, the backend's own value
 when it named one (the tiler during its revision), 5 otherwise. A client that honours it
-and gives up after a few tries behaves well under any failure of the deployment.
+and gives up after a few tries behaves well under any failure of the deployment. That
+holds for an error of the VLM too, which is passed on in the VLM's own words rather than
+in the shape above: its `503` carries `Retry-After` all the same, and any other of its
+answers carries the one the VLM named.
 
 A document the tiler refuses before it starts on it comes back from `/enroll` with the
 tiler's own status — `400`, `403` (a blocked URL), `409` (the same bytes are being
