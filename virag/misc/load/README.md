@@ -9,7 +9,7 @@ network, loads the stand and writes a report.
 ```bash
 cd misc/load
 docker compose build                      # virag-load:local = the virag image + tqdm
-docker compose up -d --wait               # start the replicas one after the other if one exits
+docker compose up -d --wait
 docker compose run --rm -T runner --docs 200 --duration 120 > report.json
 docker compose down -v
 ```

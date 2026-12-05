@@ -561,18 +561,25 @@ class QdrantStore:
 
         physical = f"{self.serving_name}__v1"
 
+        # Two processes starting on one empty Qdrant both come here, and there are two
+        # steps to lose a race at. Whoever finds a step done by the other goes on to the
+        # next — the one that lost the collection may well be the one to make the alias —
+        # so neither depends on how far the other has got.
         try:
             await self._create_physical(physical)
+
+        except Exception:
+            if not await self.qdrant.collection_exists(physical):
+                raise
+
+        try:
             await self._alias_to(physical)
 
         except Exception:
-            # Another virag process starting on the same empty Qdrant created it first.
-            if (resolved := await self._alias_target()) is None:
+            if await self._alias_target() is None:
                 raise
 
-            return resolved
-
-        return physical
+        return await self.serving_physical()
 
 
     async def _create_physical(self, name: str) -> None:

@@ -300,6 +300,60 @@ def test_resolve_reads_the_alias_each_time():
 
 
 def test_first_start_race_adopts_the_collection_another_process_created():
+    """The other process was first at both steps: the collection and the alias."""
+    store = _store()
+    mapping: dict = {}
+    _aliases(store, mapping)
+    exists = {"c__v1": False}
+
+    async def collection_exists(name):
+        return exists.get(name, False)
+
+    async def create_collection(**kwargs):
+        exists["c__v1"] = True                                          # the other process won
+        mapping["c"] = "c__v1"
+        raise _RpcError(grpc.StatusCode.ALREADY_EXISTS)
+
+    async def alias_to(physical):
+        raise _RpcError(grpc.StatusCode.ALREADY_EXISTS)
+
+    store.qdrant.collection_exists = collection_exists
+    store.qdrant.create_collection = create_collection
+    store._alias_to = alias_to
+
+    assert asyncio.run(store._resolve_or_create()) == "c__v1"
+
+
+def test_first_start_race_lost_before_the_winner_made_the_alias():
+    """The other process has created the collection and not yet pointed the alias at
+    it: this one, having lost the collection, makes the alias itself."""
+    store = _store()
+    mapping: dict = {}
+    _aliases(store, mapping)
+    exists = {"c__v1": False}
+    made = []
+
+    async def collection_exists(name):
+        return exists.get(name, False)
+
+    async def create_collection(**kwargs):
+        exists["c__v1"] = True                                          # the other process won this step…
+        raise _RpcError(grpc.StatusCode.ALREADY_EXISTS)
+
+    async def alias_to(physical):
+        made.append(physical)                                           # …and has not come to this one
+        mapping["c"] = physical
+
+    store.qdrant.collection_exists = collection_exists
+    store.qdrant.create_collection = create_collection
+    store._alias_to = alias_to
+
+    assert asyncio.run(store._resolve_or_create()) == "c__v1"
+    assert made == ["c__v1"]
+
+
+def test_first_start_race_lost_at_the_alias():
+    """This one created the collection; the other pointed the alias at it first."""
     store = _store()
     mapping: dict = {}
     _aliases(store, mapping)
@@ -308,13 +362,34 @@ def test_first_start_race_adopts_the_collection_another_process_created():
         return False
 
     async def create_collection(**kwargs):
-        mapping["c"] = "c__v1"                                          # the other process won
+        pass
+
+    async def alias_to(physical):
+        mapping["c"] = physical                                         # the other process made it a moment ago
         raise _RpcError(grpc.StatusCode.ALREADY_EXISTS)
 
     store.qdrant.collection_exists = collection_exists
     store.qdrant.create_collection = create_collection
+    store._alias_to = alias_to
 
     assert asyncio.run(store._resolve_or_create()) == "c__v1"
+
+
+def test_a_first_start_that_fails_for_another_reason_is_not_taken_for_a_lost_race():
+    store = _store()
+    _aliases(store, {})
+
+    async def collection_exists(name):
+        return False
+
+    async def create_collection(**kwargs):
+        raise _RpcError(grpc.StatusCode.RESOURCE_EXHAUSTED)
+
+    store.qdrant.collection_exists = collection_exists
+    store.qdrant.create_collection = create_collection
+
+    with pytest.raises(grpc.RpcError):
+        asyncio.run(store._resolve_or_create())
 
 
 @pytest.mark.parametrize("code, message", [

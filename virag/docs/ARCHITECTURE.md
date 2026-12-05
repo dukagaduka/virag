@@ -198,7 +198,8 @@ which has to cover the upstream's longest silence.
   also proves `TILER_API_KEY` and the metadata schema, below), VLM and Valkey. **Every dependency is fatal** — the service is useless without any one of
   them, so a failed check aborts startup. The retriever's vector size must also equal
   `QDRANT_VECTOR_SIZE` (`QdrantStore.check_vector_size`). Two processes starting on one empty Qdrant both try to create
-  `<name>__v1`; the one that loses adopts the other's.
+  `<name>__v1` and to point the alias at it; whoever finds either step done by the other
+  goes on to the next, so both start whichever is first at which.
 - **Binding** (`Binding.enforce`) — see [SECURITY.md](SECURITY.md): the Qdrant
   collection must have been embedded from the tiler's volume (its `volume_id`), or
   startup fails. A fresh collection is bound on first run (`tiler_volume_id` + the
