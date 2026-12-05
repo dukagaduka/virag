@@ -94,8 +94,8 @@ async def test_sequential_strips_reuse_one_full_page_render(browser_env, tmp_pat
     async with running_app(browser_env) as (client, state):
         blob = await capture_fixture(state, tmp_path, rows=20)
         manifest = await ingest_tiles(client, mhtml_form(blob))
-        await state.tiles.cache.clear()
-        await state.pool.page_cache.clear()
+        await state.tiles.cache.invalidate(lambda key: True)
+        await state.pool.page_cache.invalidate(lambda key: True)
 
         misses_before = state.pool.page_cache.misses
         for tile in manifest["tiles"]:

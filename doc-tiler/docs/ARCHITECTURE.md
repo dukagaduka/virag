@@ -161,9 +161,24 @@ is expensive to start; keep it warm and shared behind a semaphore.
 
 ### Tile cache
 
-In-process **LRU** (`TILER_RENDER_CACHE_SIZE`), async-safe, with **in-flight
-coalescing** — a per-key future map so concurrent requests for the same tile render
-once.
+`store/cache.py` — an in-memory async LRU (`TILER_RENDER_CACHE_SIZE` tiles) with **in-flight
+coalescing**: concurrent requests for the same tile render it once. A render belongs to
+no caller in particular — it runs as a task of its own, and everyone who wants its key
+waits for that task:
+
+- a caller that goes away (its client hung up, its request was cancelled) takes nothing
+  from the others; when the last one is gone the render is stopped, and whoever comes
+  next starts a new one;
+- a render that fails fails for every caller waiting for it, once; nothing of it is
+  kept, and the next request renders again;
+- a key invalidated while it renders (its document was re-ingested or deleted) is not
+  stored when the render ends — its callers get the result they asked for, the next
+  request a fresh one;
+- renders in flight are kept apart from the stored values: the capacity bounds what is
+  kept, never how many keys render at once, so a render is not thrown out to make room
+  only to be run again.
+
+What is cached:
 
 - Key `(doc_id, tile_num)` → final JPEG bytes (all types).
 - Web/MHTML additionally caches the full-page capture per document (in the render pool)

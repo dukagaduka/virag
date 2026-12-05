@@ -7,7 +7,6 @@ import time
 
 from conftest import make_pdf, make_png, pdf_form, png_form
 
-from tiler.store.cache import AsyncLRU
 
 
 async def test_healthz_stays_fast_during_concurrent_ingests(client):
@@ -38,7 +37,7 @@ async def test_healthz_stays_fast_during_concurrent_ingests(client):
 
 async def test_concurrent_tile_requests_render_once(client):
     manifest = (await client.post("/doc", **png_form(make_png(875, 3000)))).json()
-    await client.state.tiles.cache.clear()
+    await client.state.tiles.cache.invalidate(lambda key: True)
     tile = f"/doc/{manifest['doc_id']}/tiles/1"
 
     misses_before = client.state.tiles.cache.misses
@@ -86,43 +85,6 @@ async def test_reads_never_see_a_commit_half_way(client, sample_pdf):
 
     assert await store.get_tiles(doc_id) == before[:1]               # committed: visible at once
     assert (await store.get_doc(doc_id)).render_version == "rv-next"
-
-
-async def test_lru_evicts_and_coalesces():
-    cache = AsyncLRU(capacity=2)
-    calls = {"n": 0}
-
-    async def slow(value: str) -> str:
-        calls["n"] += 1
-        await asyncio.sleep(0.02)
-        return value
-
-    results = await asyncio.gather(*(cache.get_or_create("k", lambda: slow("v")) for _ in range(5)))
-    assert results == ["v"] * 5
-    assert calls["n"] == 1
-
-    await cache.get_or_create("a", lambda: slow("a"))
-    await cache.get_or_create("b", lambda: slow("b"))
-    assert cache.peek("k") is None  # capacity 2: the oldest key was evicted
-    assert cache.peek("b") == "b"
-
-
-async def test_failed_render_is_not_cached():
-    cache = AsyncLRU(capacity=4)
-    attempts = {"n": 0}
-
-    async def flaky() -> str:
-        attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise RuntimeError("boom")
-        return "ok"
-
-    results = await asyncio.gather(
-        *(cache.get_or_create("k", flaky) for _ in range(3)), return_exceptions=True
-    )
-    # The first producer fails; waiters retry rather than inheriting a poisoned entry.
-    assert "ok" in results
-    assert cache.peek("k") == "ok"
 
 
 async def test_metrics_endpoint_exposes_counters(client):

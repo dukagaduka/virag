@@ -85,7 +85,7 @@ async def test_drifted_tile_is_refused(client):
             ("0" * 64, doc_id),
         )
         await store.db.commit()
-    await client.state.tiles.cache.clear()
+    await client.state.tiles.cache.invalidate(lambda key: True)
 
     r = await client.get(f"/doc/{doc_id}/tiles/0")
     assert r.status_code == 409
