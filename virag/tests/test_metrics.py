@@ -303,7 +303,6 @@ def test_a_backend_operation_is_timed_and_its_outage_counted(monkeypatch):
 
 def test_a_heartbeat_that_cannot_renew_is_counted(monkeypatch):
     coordinator = make_coordinator(ttl=0.03)
-    monkeypatch.setattr("virag.coordination.os.kill", lambda pid, sig: None)
     before = value("virag_lease_renew_failures_total")
 
     async def go():
@@ -315,6 +314,19 @@ def test_a_heartbeat_that_cannot_renew_is_counted(monkeypatch):
     asyncio.run(go())
 
     assert value("virag_lease_renew_failures_total") > before
+
+
+def test_a_lease_found_expired_is_counted():
+    coordinator = make_coordinator(ttl=0.03)
+
+    async def go():
+        coordinator.valkey.expire(f"procs:{coordinator.token}")
+        task = asyncio.create_task(coordinator.heartbeat())
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    with grown("virag_leases_lost_total"):
+        asyncio.run(go())
 
 
 # ---------------------------------------------------------------------------

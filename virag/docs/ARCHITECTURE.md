@@ -438,10 +438,28 @@ is held, the *value* is the holder's token, and there is no TTL. It is taken wit
 `SET IFEQ <dead token>`, so of two processes racing for it exactly one wins; it is
 released with `DELIFEQ <own token>`, which never removes another holder's key. Before
 an irreversible step the holder checks the key is still its own and its lease alive
-(fencing). A process finding its own lease expired (its
-event loop stalled, or Valkey was gone, longer than the TTL) stops itself with SIGTERM:
-the others already count it dead. On a graceful shutdown it hands the lease back, so
-nobody waits out the TTL.
+(fencing). On a graceful shutdown a process hands the lease back, so nobody waits out
+the TTL.
+
+**A process that finds its own lease expired** — its event loop stalled, or Valkey was
+gone, longer than the TTL — does not stop: an outage of Valkey would stop every process
+at once, and none of them needs Valkey to answer a chat. It takes a lease under a new
+token and goes on (`lease: … expired … going on under …`, `virag_leases_lost_total`).
+The others already count the old token dead and may have taken what it held; the
+process itself holds it no more — its keys carry the old token, and holding is asked by
+the token of today — so a job of its own fails at its next fencing check and the
+rollback of its own enroll deletes nothing. The process does not look for "what used to
+be mine" in Valkey, and could not tell: a key with a dead token looks the same whoever
+that was. It only remembers, in memory, which token it took each thing with, so that
+when the work under it ends the key is removed if it is still there under that token,
+and left alone if another process has taken it over.
+What two processes may then both write for a moment is the same points of the same
+document, and the reconcile pass looks at the result.
+
+**Released late.** A key a process is done with while Valkey is away cannot be released
+then, and its holder is alive: nobody could take it over. The process remembers such
+keys, with the token they were taken with, and its heartbeat releases them as soon as
+Valkey answers.
 
 | Key (under `VALKEY_PREFIX`) | Holds |
 |---|---|
@@ -486,11 +504,12 @@ enrolling are free once its lease is gone, and what it left of them — points n
 marked — is the next reconcile pass's to redo; a job it ran reads as `owner lost`: with the
 alias untouched it failed, and the next `POST /revision` takes over; with the alias
 moved it is `degraded`, and the reconcile pass indexes what the collection may lack (§9). Valkey unreachable: chat keeps serving, enroll answers `503 NOT_READY`, a job
-fails at its next step without swapping, reconcile skips its pass; past the TTL the
-processes restart on their expired leases. Nothing in Valkey is the record of any work:
-what is indexed is read from Qdrant and what there is to index from the tiler, so a
-Valkey that comes back empty costs only the locks — whoever held one finds its lease
-gone and restarts.
+fails at its next step without swapping, reconcile skips its pass, `/ready` stays `200`
+and names Valkey; an enroll already running goes on and answers. When Valkey is back,
+a process whose lease outlived the outage carries on as if nothing happened, and one
+whose lease did not takes a new one — nobody restarts, however long it was. Nothing in
+Valkey is the record of any work: what is indexed is read from Qdrant and what there is
+to index from the tiler, so a Valkey that comes back empty costs only the locks.
 
 An upstream that vanishes without closing its connections (its host or the network went
 down) is noticed in about 25 s (TCP keepalive, §6): the enroll reading its stream fails,

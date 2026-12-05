@@ -223,7 +223,8 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   | `virag_upstream_waiting{upstream}`, `virag_upstream_wait_seconds{upstream}` | Calls queued for a concurrency slot (`*_MAX_CONCURRENCY`) and how long they waited. |
   | `virag_upstream_resting{upstream}` | `1` while an upstream that kept failing is given a rest and not called — the reranker only; chats go on without it. Worth an alert when it stays `1`. |
   | `virag_backend_seconds{backend,op}`, `virag_backend_unavailable_total{backend,op}` | Qdrant and Valkey operations. |
-  | `virag_lease_renew_failures_total` | Heartbeats that could not renew the process's lease. |
+  | `virag_lease_renew_failures_total` | Heartbeats that could not renew the process's lease: Valkey does not answer. |
+  | `virag_leases_lost_total` | Times the process found its lease expired and went on under a new one — after an outage of Valkey, or a stall of the process, longer than `VIRAG_PROCESS_TTL_SEC`. |
   | `virag_enrolls_total{result}`, `virag_enroll_points_total`, `virag_enroll_seconds` | Enrolls: `enrolled`, `refused`, `in_progress`, `failed`. |
   | `virag_reconcile_leader`, `virag_reconcile_seconds`, `virag_reconcile_docs_total{action}` | Reconcile: who leads, how long a pass takes, docs `deleted` (the tiler no longer serves them), `indexed` (from scratch, from the stored tiles), `busy` (left to the enroll holding them), `failed`. |
   | `virag_revision_running{kind}`, `virag_revision_jobs_total{kind,state}`, `virag_revision_docs_total{result}` | Revision and rollback jobs of this process. |
@@ -237,8 +238,9 @@ caps (`*_MAX_CONCURRENCY`) multiply with the process count — size them accordi
   `DEBUG`. uvicorn's own access log is off: it cannot name the request. Notable lines: the
   `ready: …` summary at startup (all backends + `render_version`), `lease: <token>
   (<host>/<pid>)` naming the process in Valkey, `<key>: taken over from dead process` when a
-  revision job, the reconcile lead or a document being enrolled moves, `lease: … expired` (critical) when a process
-  stops itself, `reranker: off` (warning) when none is configured, per-request `rag
+  revision job, the reconcile lead or a document being enrolled moves, `lease: … expired … going on under …`
+  (warning) when a process outlived its lease — Valkey was away, or the process stalled, longer than
+  `VIRAG_PROCESS_TTL_SEC` — and took a new one, `lease: cannot renew` while Valkey does not answer, `reranker: off` (warning) when none is configured, per-request `rag
   query` / `rag retrieved` / `rag reranked` / `rag injected` counts, `rag rerank failed`
   (a warning for an outage, an error for a refusal) when a chat fell back to the
   retriever's order, `reranker failed 5 calls in a row: it is not called for the next

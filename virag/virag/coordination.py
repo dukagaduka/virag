@@ -3,7 +3,9 @@ document, who runs the revision, who leads reconcile.
 
 Every process holds a lease, `procs:<token>` — the only key with a TTL. It renews it
 every ttl/3 with SET XX (only while it still exists), so an expired lease never comes
-back: a dead token stays dead.
+back: a dead token stays dead. A process that finds its own lease gone — Valkey was
+away, or the process stalled, longer than the TTL — goes on under a new token: what it
+held under the old one is the others' to take, and it no longer counts it its own.
 
 Whatever a process holds is one key: its name says what is held, its value is the
 holder's token, and it has no TTL of its own. It is taken with SET NX; once the
@@ -30,7 +32,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import signal
 import socket
 import time
 import uuid
@@ -77,13 +78,19 @@ class Coordinator:
         self.store  = store
         self.ttl    = process_ttl_sec
 
-        self.token = uuid.uuid4().hex
-        self.identity = {
-            "token": self.token,
-            "host": socket.gethostname(),
-            "pid": os.getpid(),
-            "started_at": int(time.time()),
-        }
+        self.token = ""
+        self.identity: dict = {}
+
+        # What this process holds: name → the token it took it with. A process whose
+        # lease expired has a new token; this is how it still knows which keys are its
+        # own to let go of — it no longer holds them (`_holds`), but nobody else should
+        # have to find them dead.
+        self._taken: dict[str, str] = {}
+
+        # What it is done with and could not release, Valkey being away, likewise.
+        self._unreleased: dict[str, str] = {}
+
+        self._new_token()
 
 
     # ------------------------------------------------------------------ #
@@ -96,25 +103,45 @@ class Coordinator:
 
 
     async def heartbeat(self) -> None:
-        """Renew the lease every ttl/3 until cancelled. A lease found expired means the
-        other processes already count this one dead and may have taken what it held, so
-        it stops itself: SIGTERM, graceful shutdown, restarted under a new token."""
+        """Renew the lease every ttl/3 until cancelled.
+
+        A lease found expired means the other processes already count this one dead and
+        may have taken what it held. The process does not stop for that — an outage of
+        Valkey longer than the TTL would stop every process at once, and none of them
+        needs Valkey to answer a chat. It takes a lease under a new token instead: what
+        it held under the old one it holds no more (`_holds`), so a job of its own fails
+        at its next fencing check and a rollback of its own enroll deletes nothing.
+        """
+        expired = None                                          # the token found gone, until a new lease is taken
+
         while True:
             await asyncio.sleep(self.ttl / 3)
 
             try:
-                renewed = await self.valkey.set_ttl(self._lease_key(self.token), self.identity, self.ttl, xx=True)
+                # Valkey answers again: let go of what was done with while it did not.
+                await self._release_late()
+
+                if expired is None:
+                    if await self.valkey.set_ttl(self._lease_key(self.token), self.identity, self.ttl, xx=True):
+                        continue
+
+                    expired = self.token
+                    self._new_token()
+
+                await self.register()
 
             except ApiError as e:
                 metrics.LEASE_RENEW_FAILURES.inc()
                 log.warning("lease: cannot renew (%s); retrying", e.message)
                 continue
 
-            if not renewed:
-                log.critical("lease: %s expired; other processes count this one dead — stopping", self.token)
-                os.kill(os.getpid(), signal.SIGTERM)
-
-                return
+            metrics.LEASES_LOST.inc()
+            log.warning(
+                "lease: %s expired — Valkey was away, or this process stalled, for more than %ss. The other "
+                "processes count it dead and may have taken what it held; going on under %s",
+                expired, self.ttl, self.token,
+            )
+            expired = None
 
 
     async def close(self) -> None:
@@ -153,7 +180,7 @@ class Coordinator:
                 await self._release(name)
 
             except ApiError as e:  # never mask the write's own outcome
-                log.error("enroll: cannot release doc_id=%s (%s); it is held until this process ends", doc_id, e.message)
+                log.error("enroll: cannot release doc_id=%s (%s); it is released once Valkey answers", doc_id, e.message)
 
 
     @asynccontextmanager
@@ -177,7 +204,7 @@ class Coordinator:
                     await self._release(self._enroll_key(doc_id))
 
                 except ApiError as e:  # never mask the pass's own outcome
-                    log.error("reconcile: cannot release doc_id=%s (%s); it is held until this process ends", doc_id, e.message)
+                    log.error("reconcile: cannot release doc_id=%s (%s); it is released once Valkey answers", doc_id, e.message)
 
 
     async def holds_enroll(self, doc_id: str) -> bool:
@@ -284,8 +311,12 @@ class Coordinator:
         """Take `name` for this process — free, or held by a dead process (taken over).
         None once taken; otherwise the token of the live process holding it, which may
         be this one."""
+        token = self.token
+
         while True:
-            if await self.valkey.set_nx(name, self.token):
+            if await self.valkey.set_nx(name, token):
+                self._taken[name] = token
+
                 return None
 
             holder = await self.valkey.get(name)
@@ -295,7 +326,8 @@ class Coordinator:
             if not await self._owner_dead(holder):
                 return holder
 
-            if await self.valkey.set_ifeq(name, self.token, holder):
+            if await self.valkey.set_ifeq(name, token, holder):
+                self._taken[name] = token
                 log.warning("%s: taken over from dead process %s", name, holder)
 
                 return None
@@ -312,8 +344,30 @@ class Coordinator:
 
 
     async def _release(self, name: str) -> None:
-        """Release `name` if this process still holds it."""
-        await self.valkey.delete_ifeq(name, self.token)
+        """Release `name` if it is still held under the token this process took it with —
+        which is not its token of today when its lease expired in between: the key is
+        then let go of all the same, unless another process has taken it over. When
+        Valkey cannot be told so right now, the heartbeat tells it as soon as it answers
+        (`_release_late`): a process that goes on living must not go on holding what it
+        is done with."""
+        token = self._taken.pop(name, self.token)
+
+        try:
+            await self.valkey.delete_ifeq(name, token)
+
+        except ApiError:
+            self._unreleased[name] = token
+            raise
+
+
+    async def _release_late(self) -> None:
+        """Release what could not be released when it was done with, each under the
+        token it was taken with."""
+        for name, token in list(self._unreleased.items()):
+            await self.valkey.delete_ifeq(name, token)
+            del self._unreleased[name]
+
+            log.warning("%s: released late, Valkey was away when it was done with", name)
 
 
     async def _alive(self, tokens: Iterable[str]) -> dict[str, bool]:
@@ -325,6 +379,17 @@ class Coordinator:
 
     async def _owner_dead(self, token: str) -> bool:
         return not (await self._alive([token]))[token]
+
+
+    def _new_token(self) -> None:
+        """A token nobody has seen: this process as the others are to know it from now on."""
+        self.token = uuid.uuid4().hex
+        self.identity = {
+            "token": self.token,
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "started_at": int(time.time()),
+        }
 
 
     @staticmethod

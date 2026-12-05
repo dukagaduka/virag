@@ -4,7 +4,6 @@ reconcile pass, drain, the revision job, the reconcile lead."""
 from __future__ import annotations
 
 import asyncio
-import signal
 
 import pytest
 
@@ -53,37 +52,174 @@ def test_heartbeat_renews_the_lease():
     assert asyncio.run(go()) is True
 
 
-def test_heartbeat_on_an_expired_lease_stops_the_process(monkeypatch):
-    coordinator = make_coordinator(ttl=0.03)
+def _never_killed(monkeypatch) -> list:
     killed = []
-    monkeypatch.setattr("virag.coordination.os.kill", lambda pid, sig: killed.append(sig))
+    monkeypatch.setattr("virag.coordination.os.kill", lambda pid, sig: killed.append(sig), raising=False)
+
+    return killed
+
+
+def test_a_process_that_finds_its_lease_expired_goes_on_under_a_new_one(monkeypatch, caplog):
+    """It does not stop: after an outage of Valkey every process would, all at once —
+    and none of them needs Valkey to answer a chat."""
+    coordinator = make_coordinator(ttl=0.03)
+    killed = _never_killed(monkeypatch)
+    old = coordinator.token
 
     async def go():
         coordinator.valkey.expire(lease_key(coordinator))               # the loop stalled past the ttl
-        await coordinator.heartbeat()                                   # returns once it gave up
-
-    asyncio.run(go())
-
-    assert killed == [signal.SIGTERM]
-    assert lease_key(coordinator) not in coordinator.valkey.values      # never revived
-
-
-def test_heartbeat_retries_while_valkey_is_unreachable(monkeypatch):
-    coordinator = make_coordinator(ttl=0.03)
-    killed = []
-    monkeypatch.setattr("virag.coordination.os.kill", lambda pid, sig: killed.append(sig))
-
-    async def go():
-        coordinator.valkey.down = True
         task = asyncio.create_task(coordinator.heartbeat())
-        await asyncio.sleep(0.05)
-        coordinator.valkey.down = False
         await asyncio.sleep(0.05)
         task.cancel()
 
     asyncio.run(go())
 
     assert killed == []
+    assert coordinator.token != old and coordinator.identity["token"] == coordinator.token
+    assert f"procs:{old}" not in coordinator.valkey.values             # the old lease never comes back
+    assert coordinator.valkey.values[lease_key(coordinator)][0]["token"] == coordinator.token
+    assert [record.message for record in caplog.records if "expired" in record.message and old in record.message]
+
+
+def test_what_was_held_under_the_expired_lease_is_held_no_more(monkeypatch):
+    """The others may have taken it: a job of this process fails at its fencing check,
+    and the rollback of its enroll deletes nothing."""
+    store, a, b = _pair()
+    a.ttl = 0.03
+    _never_killed(monkeypatch)
+
+    async def go():
+        seen = {}
+
+        async with a.enrolling("doc"):
+            await a.acquire_revision()
+            assert await a.lead_reconcile()
+            seen["before"] = (await a.holds_enroll("doc"), await a.owns_revision())
+
+            a.valkey.expire(lease_key(a))
+            task = asyncio.create_task(a.heartbeat())
+            await asyncio.sleep(0.05)
+            task.cancel()
+
+            seen["after"] = (await a.holds_enroll("doc"), await a.owns_revision())
+            seen["taken over by another"] = await b.acquire_revision() is None
+
+        seen["leads again"] = await a.lead_reconcile()                  # under its new lease, like anybody
+
+        return seen
+
+    assert asyncio.run(go()) == {
+        "before": (True, True),
+        "after": (False, False),
+        "taken over by another": True,
+        "leads again": True,
+    }
+
+
+def test_a_hold_taken_under_the_expired_lease_is_let_go_of_by_the_token_it_was_taken_with():
+    """The process has another token by the time its enroll ends: it does not hold the
+    document any more, yet the key is its own to remove — or another's, if taken over."""
+    _, a, b = _pair()
+    a.ttl = 0.03
+
+    async def lose_the_lease():
+        a.valkey.expire(lease_key(a))
+        task = asyncio.create_task(a.heartbeat())
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    async def go():
+        seen = {}
+
+        async with a.enrolling("left-alone"):
+            await lose_the_lease()
+
+        seen["nobody took it over"] = "enroll:left-alone" in a.valkey.values
+
+        async with a.enrolling("taken-over"):
+            await lose_the_lease()
+
+            async with b.enrolling("taken-over"):                       # its holder reads as dead: b takes it
+                pass
+
+            await b._take("enroll:taken-over")                          # and holds it when a's enroll ends
+
+        seen["another process holds it now"] = a.valkey.values["enroll:taken-over"][0] == b.token
+
+        return seen
+
+    assert asyncio.run(go()) == {"nobody took it over": False, "another process holds it now": True}
+
+
+def test_heartbeat_retries_while_valkey_is_unreachable_and_survives_its_return(monkeypatch):
+    """Valkey away for longer than the ttl, then back with the lease gone: no process
+    stops, each takes a new lease."""
+    coordinator = make_coordinator(ttl=0.03)
+    killed = _never_killed(monkeypatch)
+    old = coordinator.token
+
+    async def go():
+        coordinator.valkey.down = True
+        task = asyncio.create_task(coordinator.heartbeat())
+        await asyncio.sleep(0.06)                                       # two ttls without Valkey
+
+        during = coordinator.token
+        coordinator.valkey.expire(lease_key(coordinator))               # what the outage did to the lease
+        coordinator.valkey.down = False
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+        return during
+
+    during = asyncio.run(go())
+
+    assert killed == []
+    assert during == old                                                # nothing changes while it cannot be told
+    assert coordinator.token != old and lease_key(coordinator) in coordinator.valkey.values
+
+
+def test_a_lease_that_survived_a_short_outage_is_kept():
+    coordinator = make_coordinator(ttl=0.03)
+    old = coordinator.token
+
+    async def go():
+        coordinator.valkey.down = True
+        task = asyncio.create_task(coordinator.heartbeat())
+        await asyncio.sleep(0.02)
+        coordinator.valkey.down = False                                 # back before anything expired
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    asyncio.run(go())
+
+    assert coordinator.token == old
+
+
+def test_what_could_not_be_released_is_released_once_valkey_answers():
+    """A process lives through an outage now, so it must not keep what it finished
+    during one: the document would refuse every enroll until the process restarted."""
+    _, a, b = _pair()
+    a.ttl = 0.03
+
+    async def go():
+        async with a.enrolling("doc"):
+            a.valkey.down = True                                        # Valkey goes away while the enroll runs
+
+        heartbeat = asyncio.create_task(a.heartbeat())
+        await asyncio.sleep(0.02)
+        a.valkey.down = False                                           # back before the lease ran out
+        held_still = dict(await b.enrolling_now())
+        await asyncio.sleep(0.03)
+        heartbeat.cancel()
+
+        async with b.enrolling("doc"):                                  # free again, without anybody dying
+            return held_still, a.token
+
+    token = a.token
+    held_still, token_after = asyncio.run(go())
+
+    assert held_still == {"doc": token}                                 # still held when Valkey came back…
+    assert token_after == token                                         # …and its holder alive, under the same lease
 
 
 def test_close_hands_back_the_lease_and_the_reconcile_lead():
