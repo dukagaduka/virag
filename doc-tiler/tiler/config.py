@@ -18,6 +18,7 @@ import sys
 from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
+from typing import ClassVar
 
 import orjson
 from pydantic import Field, ValidationError, model_validator
@@ -198,7 +199,7 @@ class PixelSettings(_Section):
 class RenderSettings(_Section):
     """Where rendering runs: the pools, their limits, the tile cache, Chromium's behaviour."""
 
-    n_render_workers: int = Field(0, ge=0)      # 0 => cpu count
+    n_render_workers: int = Field(0, ge=0)      # 0 => min(cpu, 8)
     n_browsers: int = Field(0, ge=0)            # 0 => min(cpu, 4)
     # Slots bulk work (ingest) may hold, so an interactive tile request always finds a free one.
     n_bulk_render_workers: int = Field(0, ge=0)  # 0 => render_workers // 2 (at least 1)
@@ -220,10 +221,16 @@ class RenderSettings(_Section):
     safe_fullpage_px: int = 30000               # a page taller than this is captured tile by tile
 
 
+    # What an unset pool size stops at. A worker is a process that takes ~130 MB idle
+    # and up to `render_worker_memory` at work: one per CPU of a big host is tens of
+    # gigabytes held for nothing.
+    DEFAULT_RENDER_WORKERS_AT_MOST: ClassVar[int] = 8
+
+
     @property
     def render_workers(self) -> int:
-        """Process-pool size; defaults to the CPU count."""
-        return self.n_render_workers or self._cpu_count()
+        """Process-pool size; defaults to the CPU count, 8 at most."""
+        return self.n_render_workers or min(self._cpu_count(), self.DEFAULT_RENDER_WORKERS_AT_MOST)
 
 
     @property

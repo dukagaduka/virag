@@ -164,8 +164,9 @@ TILER_N_RENDER_WORKERS × TILER_RENDER_WORKER_MEMORY  +  Chromium  +  ~0.5 GiB
 
 where Chromium needs roughly 0.3–0.5 GiB per `TILER_N_BROWSERS`. With that, a heavy
 document fails on its own (`422 RENDER_TOO_LARGE`) instead of drawing the kernel's OOM
-killer onto the container. The defaults (a worker per CPU) are sized for a dedicated
-host; on a shared one lower `TILER_N_RENDER_WORKERS` rather than the per-worker memory.
+killer onto the container. The default pool is a worker per CPU, 8 at most; on a
+shared host lower `TILER_N_RENDER_WORKERS` rather than the per-worker memory, and raise
+it on purpose for a host that renders much at once.
 A worker that still dies (a decoder crash) or hangs is replaced on its own, never
 taking the service or the other renders down: see `tiler_render_worker_restarts_total`.
 

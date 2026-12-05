@@ -229,3 +229,17 @@ async def test_bulk_slots_default_to_half_the_pools(tmp_path):
     assert (s.bulk_render_workers, s.bulk_browsers) == (4, 1)
     assert RenderSettings(n_render_workers=1).bulk_render_workers == 1
     assert RenderSettings(n_render_workers=8, n_bulk_render_workers=6).bulk_render_workers == 6
+
+
+def test_the_render_pool_defaults_to_a_worker_per_cpu_and_stops_at_eight(monkeypatch):
+    """A worker is a process: one per CPU of a 224-CPU host took 11 GB doing nothing."""
+    from tiler.config import RenderSettings
+
+    for cpus, workers in ((2, 2), (8, 8), (224, 8)):
+        RenderSettings._cpu_count.cache_clear()
+        monkeypatch.setattr("tiler.config.os.sched_getaffinity", lambda pid, cpus=cpus: set(range(cpus)))
+
+        assert RenderSettings().render_workers == workers
+        assert RenderSettings(n_render_workers=32).render_workers == 32     # asked for on purpose
+
+    RenderSettings._cpu_count.cache_clear()

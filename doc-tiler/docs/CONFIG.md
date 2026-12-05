@@ -56,7 +56,7 @@ stored docs are re-rendered by a revision before the service serves again (see
 | Variable | Default | Meaning |
 |---|---|---|
 | `TILER_N_BROWSERS` | `min(cpu, 4)` | Max concurrent Chromium renders (semaphore). |
-| `TILER_N_RENDER_WORKERS` | `cpu_count` | Process-pool size (PDF raster / PIL / hashing). |
+| `TILER_N_RENDER_WORKERS` | `min(cpu, 8)` | Process-pool size (PDF raster / PIL / hashing). Each worker is a process — ~130 MB idle, up to `TILER_RENDER_WORKER_MEMORY` at work — so the default stops at 8: one per CPU of a large host is tens of gigabytes held idle. Raise it for a host that renders a lot at once. |
 | `TILER_N_BULK_RENDER_WORKERS` | `render_workers // 2` | Process-pool tasks ingest may hold at once, so an interactive tile request always finds a free worker (min 1). |
 | `TILER_N_BULK_BROWSERS` | `browsers // 2` | Chromium renders ingest (URL capture, MHTML) may hold at once (min 1). |
 | `TILER_RECYCLE_AFTER` | `500` | Recycle a Chromium process after N renders. |
