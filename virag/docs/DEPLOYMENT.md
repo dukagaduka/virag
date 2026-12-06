@@ -21,7 +21,8 @@ docker compose up -d
 
 # 2. virag + tiler + Qdrant + Valkey
 cd ../service
-cp .env.example .env                                  # images, ports, volume paths
+# each of the three begins with what to set; what is under ADVANCED works as it stands
+cp .env.example .env                                  # volume paths, virag's port
 cp virag.env.example virag.env                        # keys, VLM_*, RETRIEVER_*, QDRANT_VECTOR_SIZE, …
 cp tiler.env.example tiler.env                        # TILER_API_KEY, geometry, pools
 cp configs/valkey.example.conf configs/valkey.conf    # requirepass

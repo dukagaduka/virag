@@ -6,7 +6,9 @@ startup if unset — `QDRANT_VECTOR_SIZE`, `VLM_BASE_URL`, `VLM_MODEL_NAME`, `VA
 everything else has a default. A ready-to-edit template lives at
 [`deploy/service/virag.env.example`](../deploy/service/virag.env.example); the Compose
 variables are in [`deploy/service/.env.example`](../deploy/service/.env.example) (see
-[DEPLOYMENT.md](DEPLOYMENT.md) for which file holds what).
+[DEPLOYMENT.md](DEPLOYMENT.md) for which file holds what). Each template begins with
+what a deployment sets — keys, addresses, models, how RAG behaves — and keeps the rest,
+at its defaults, under `ADVANCED`.
 
 Every variable, its default and its bounds are declared once, as pydantic-settings
 fields in `virag/settings.py`: each section reads its own prefix and a field's name is

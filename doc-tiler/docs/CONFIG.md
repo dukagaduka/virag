@@ -5,7 +5,9 @@ collides with unrelated env in a shared container). Non-config system vars the i
 sets — `TZ`, `LANG`, `HOME`, `PLAYWRIGHT_BROWSERS_PATH`, the `APP_UID`/`APP_GID`
 identity constants — are not part of this namespace.
 
-A ready-to-edit template lives at [`deploy/.env.example`](../deploy/.env.example).
+A ready-to-edit template lives at [`deploy/.env.example`](../deploy/.env.example): it
+begins with what a deployment sets — the key, the tile geometry, the pools sized for the
+host — and keeps the rest, at its defaults, under `ADVANCED`.
 
 ---
 
