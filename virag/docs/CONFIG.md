@@ -1,8 +1,8 @@
 # Configuration
 
 All application configuration is read from environment variables at startup by
-`Settings.from_env()` (`virag/settings.py`). Four variables are **required** and abort
-startup if unset — `QDRANT_VECTOR_SIZE`, `VLM_BASE_URL`, `VLM_MODEL_NAME`, `VALKEY_URL`;
+`Settings.from_env()` (`virag/settings.py`). Three variables are **required** and abort
+startup if unset — `VLM_BASE_URL`, `VLM_MODEL_NAME`, `VALKEY_URL`;
 everything else has a default. A ready-to-edit template lives at
 [`deploy/service/virag.env.example`](../deploy/service/virag.env.example); the Compose
 variables are in [`deploy/service/.env.example`](../deploy/service/.env.example) (see
@@ -119,7 +119,6 @@ N times as much.
 | `QDRANT_TIMEOUT_SEC` | no | `60` | Per-call gRPC deadline (≥ 1). |
 | `QDRANT_MAX_RETRIES` | no | `3` | Replays on `UNAVAILABLE` (0–4; gRPC caps a call at 5 attempts), with the shared `HTTP_RETRY_BACKOFF_*` backoff. Only idempotent calls: every point op and the collection reads/metadata update — never create/delete/alias changes. A still-unreachable Qdrant surfaces as `503`. |
 | `QDRANT_COLLECTION_NAME` | no | `store-collection` | Collection to enroll into / query. |
-| `QDRANT_VECTOR_SIZE` | **yes** | — | Embedding dimensionality (≥ 1). Must match the embedding model. |
 | `QDRANT_DISTANCE_TYPE` | no | `Cosine` | One of `Cosine`, `Dot`, `Euclid`, `Manhattan`. |
 | `QDRANT_CHUNK_SIZE` | no | `24` | Per-upsert message budget, in **megabytes** (≥ 1). `upsert` splits into sub-batches so no single request exceeds this. Over gRPC a vector float costs ~4 B, so `QDRANT_MAX_BATCH_CHUNKS` usually binds first (1024 × 2048-d ≈ 8 MB); Qdrant's 32 MB body limit is a REST limit (a 35 MB gRPC upsert was accepted in testing). |
 | `QDRANT_MAX_BATCH_CHUNKS` | no | `1024` | Hard cap on points per upsert request (≥ 1), applied on top of the byte budget. |

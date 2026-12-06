@@ -27,7 +27,7 @@ docker compose up -d
 cd ../service
 cp .env.example .env && cp virag.env.example virag.env && cp tiler.env.example tiler.env
 cp configs/valkey.example.conf configs/valkey.conf && cp configs/qdrant.example.yaml configs/qdrant.yaml
-# replace every `dummy` (keys, passwords), set VLM_*, QDRANT_VECTOR_SIZE, RETRIEVER_BASE_URL
+# replace every `dummy` (keys, passwords), set VLM_*, RETRIEVER_BASE_URL
 docker compose up --build
 curl -s localhost:48000/ready | jq
 
@@ -117,6 +117,6 @@ uvicorn virag.main:app --host 0.0.0.0 --port 8080
 (Use whatever Python environment tooling you prefer — a venv or a conda/mamba env with
 the dependencies installed; virag doesn't require a specific one.)
 
-Requires `QDRANT_VECTOR_SIZE`, `VLM_BASE_URL`, `VLM_MODEL_NAME` and `VALKEY_URL` in the environment
+Requires `VLM_BASE_URL`, `VLM_MODEL_NAME` and `VALKEY_URL` in the environment
 (see [docs/CONFIG.md](docs/CONFIG.md)); every backend is checked at startup and a
 failure aborts the boot.

@@ -198,7 +198,7 @@ class FakeStore:
             if doc_ids is None or doc_id in doc_ids
         }
 
-    async def ensure_collection(self):
+    async def ensure_collection(self, vector_size):
         pass
 
     async def serving_physical(self) -> str:
@@ -508,7 +508,7 @@ def make_settings(**overrides) -> Settings:
         http_settings=HttpSettings(backoff_base_sec=0, backoff_cap_sec=0),
         qdrant_settings=QdrantStoreSettings(
             base_url="http://qdrant", grpc_port=6334, timeout_sec=60, max_retries=0,
-            collection_name="c", vector_size=4, distance_type=Distance.COSINE,
+            collection_name="c", distance_type=Distance.COSINE,
             chunk_size=24, max_batch_chunks=1024,
         ),
         valkey_settings=ValkeySettings(url="redis://valkey:6379/0"),
@@ -531,12 +531,16 @@ def make_settings(**overrides) -> Settings:
 
 
 def make_store(settings: Settings | None = None):
-    """A real QdrantStore (no network until used) configured like production."""
+    """A real QdrantStore (no network until used) configured like production, as it is
+    once started against a retriever of 4-d vectors."""
     from virag.clients.qdrant_store import QdrantStore
 
     settings = settings or make_settings()
 
-    return QdrantStore.from_settings(settings.qdrant_settings, settings.http_settings)
+    store = QdrantStore.from_settings(settings.qdrant_settings, settings.http_settings)
+    store.vector_size = 4
+
+    return store
 
 
 def build_app(*, settings=None, store=None, coordinator=None, retriever=None, reranker=None, tiler=None, vlm=None,

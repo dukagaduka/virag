@@ -135,7 +135,6 @@ class QdrantStore:
         self,
         base_url: str,
         collection_name: str,
-        vector_size: int,
         *,
         grpc_port: int,
         api_key: str,
@@ -154,8 +153,9 @@ class QdrantStore:
         # ops (create/index/metadata) use the physical collection it resolves to.
         self.serving_name = collection_name
 
-        # Internal collection params
-        self.vector_size = vector_size
+        # Internal collection params. The size of the vectors is the retriever's, known
+        # once `ensure_collection` was told it at startup.
+        self.vector_size: int | None = None
         self.distance_type = distance_type
 
         # Upsert batching limits
@@ -187,7 +187,6 @@ class QdrantStore:
         return cls(
             base_url=qs.base_url,
             collection_name=qs.collection_name,
-            vector_size=qs.vector_size,
             grpc_port=qs.grpc_port,
             api_key=qs.api_key,
             timeout=qs.timeout_sec,
@@ -204,10 +203,13 @@ class QdrantStore:
     # lifecycle
     # ------------------------------------------------------------------ #
     @_unavailable_as_503
-    async def ensure_collection(self) -> None:
+    async def ensure_collection(self, vector_size: int) -> None:
         """The first call at startup: the serving collection exists (created, with its
-        alias, on an empty Qdrant), holds vectors of the configured size and distance,
-        and is indexed. Also where a wrong QDRANT_API_KEY shows."""
+        alias, on an empty Qdrant), holds vectors of `vector_size` — what the retriever
+        returns — and of the configured distance, and is indexed. Also where a wrong
+        QDRANT_API_KEY shows."""
+        self.vector_size = vector_size
+
         try:
             physical = await self._resolve_or_create()
 
@@ -222,12 +224,6 @@ class QdrantStore:
 
         await self._validate(physical)
         await self._ensure_indexes(physical)
-
-
-    def check_vector_size(self, dimension: int | None) -> None:
-        """The retriever's vectors must fit the collection, or the first upsert fails."""
-        if dimension != self.vector_size:
-            raise self._misfit(f"retriever returns {dimension}-d vectors but QDRANT_VECTOR_SIZE is {self.vector_size}")
 
 
     async def close(self) -> None:
@@ -509,7 +505,7 @@ class QdrantStore:
         if info.size != self.vector_size:  # type: ignore
             raise conflict(
                 f"Previous collection {restored} holds {info.size}-d vectors "  # type: ignore
-                f"but QDRANT_VECTOR_SIZE is {self.vector_size}; revert the retriever config first",
+                f"but the retriever returns {self.vector_size}-d ones; go back to the retriever it was built with first",
             )
 
         meta = await self._collection_metadata(restored)
@@ -589,10 +585,13 @@ class QdrantStore:
                 vectors_config=VectorParams(size=self.vector_size, distance=self.distance_type),
             )
 
+            log.info("qdrant: collection %s created for %d-d vectors, %s distance", name, self.vector_size, self.distance_type.value)
+
 
     async def _validate(self, name: str) -> None:
-        """The collection must hold vectors of the configured size and distance: anything
-        else is a collection of another setup, and every point op on it would fail."""
+        """The collection must hold vectors of the retriever's size and of the configured
+        distance: anything else is a collection of another setup, and every point op on
+        it would fail."""
         vectors_info = (await self.qdrant.get_collection(name)).config.params.vectors
 
         size = vectors_info.size # type: ignore
@@ -600,7 +599,8 @@ class QdrantStore:
 
         if size != self.vector_size:
             raise self._misfit(
-                f"Qdrant collection `{name}` holds {size}-d vectors but QDRANT_VECTOR_SIZE is {self.vector_size}"
+                f"Qdrant collection `{name}` holds {size}-d vectors but the retriever returns {self.vector_size}-d ones: "
+                f"it was built with another model. Go back to that retriever, or name a new collection (QDRANT_COLLECTION_NAME)"
             )
 
         if distance_type != self.distance_type:

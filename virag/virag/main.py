@@ -153,9 +153,9 @@ async def lifespan(app: FastAPI):
         _warn_open_routes(settings)
 
         # Every dependency is essential; a failed check refuses startup.
-        await _require_dependency("qdrant", store.ensure_collection())
+        # The retriever first: the size of its vectors is the size of the collection's.
         await _require_dependency("retriever", retriever.check_connection())
-        store.check_vector_size(retriever.dimension)
+        await _require_dependency("qdrant", store.ensure_collection(retriever.dimension))
         await _require_dependency("tiler", tiler.check_connection())
         await _require_dependency("vlm", vlm.check_connection())
         await _require_dependency("valkey", valkey.check_connection())
@@ -225,7 +225,7 @@ async def lifespan(app: FastAPI):
         log.info(
             "ready: qdrant=%s vector_size=%d collection=%s distance=%s valkey_prefix=%s retriever=%s reranker=%s tiler=%s vlm=%s model=%s render_version=%s",
             settings.qdrant_settings.base_url,
-            settings.qdrant_settings.vector_size,
+            store.vector_size,
             settings.qdrant_settings.collection_name,
             settings.qdrant_settings.distance_type.value,
             settings.valkey_settings.prefix,

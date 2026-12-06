@@ -23,7 +23,7 @@ docker compose up -d
 cd ../service
 # each of the three begins with what to set; what is under ADVANCED works as it stands
 cp .env.example .env                                  # volume paths, virag's port
-cp virag.env.example virag.env                        # keys, VLM_*, RETRIEVER_*, QDRANT_VECTOR_SIZE, …
+cp virag.env.example virag.env                        # keys, VLM_*, RETRIEVER_*, the collection's name, …
 cp tiler.env.example tiler.env                        # TILER_API_KEY, geometry, pools
 cp configs/valkey.example.conf configs/valkey.conf    # requirepass
 cp configs/qdrant.example.yaml configs/qdrant.yaml    # service.api_key
@@ -84,7 +84,7 @@ copied from a tracked `.example` (the copies are git-ignored):
 | File | Read by | Holds |
 |---|---|---|
 | `.env` | Compose only | `*_DEPLOY_*`: images, container names, published hosts/ports, volume paths. No container sees it. |
-| `virag.env` | virag | `VIRAG_*`, `QDRANT_*`, `VALKEY_*`, `RETRIEVER_*`, `RERANKER_*`, `TILER_*` (how virag reaches the tiler), `VLM_*` — see [CONFIG.md](CONFIG.md). Required: `QDRANT_VECTOR_SIZE`, `VLM_BASE_URL`, `VLM_MODEL_NAME`, `VALKEY_URL`. |
+| `virag.env` | virag | `VIRAG_*`, `QDRANT_*`, `VALKEY_*`, `RETRIEVER_*`, `RERANKER_*`, `TILER_*` (how virag reaches the tiler), `VLM_*` — see [CONFIG.md](CONFIG.md). Required: `VLM_BASE_URL`, `VLM_MODEL_NAME`, `VALKEY_URL`. |
 | `tiler.env` | doc-tiler | the tiler's own `TILER_*` (key, geometry, pixel tier, pools) — see doc-tiler's CONFIG.md. |
 | `configs/valkey.conf` | Valkey | `requirepass`, AOF. |
 | `configs/qdrant.yaml` | Qdrant | `service.api_key`, merged over the image's defaults. |

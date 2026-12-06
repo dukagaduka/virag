@@ -93,7 +93,6 @@ class QdrantStoreSettings(_Section):
     timeout_sec: int = Field(60, ge=1)          # per-call deadline
     max_retries: int = Field(3, ge=0, le=4)     # gRPC caps a call at 5 attempts in total
     collection_name: str = "store-collection"   # the serving alias
-    vector_size: int = Field(ge=1)
     distance_type: Distance = Distance.COSINE
     chunk_size: int = Field(24, ge=1)           # per-upsert budget, MB
     max_batch_chunks: int = Field(1024, ge=1)   # hard cap on points per upsert

@@ -12,7 +12,6 @@ def _base_env(monkeypatch):
     """The minimum env for a valid Settings: the required vars."""
     for key in list(_ALL_KEYS):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("QDRANT_VECTOR_SIZE", "768")
     monkeypatch.setenv("VLM_BASE_URL", "http://vlm/v1")
     monkeypatch.setenv("VLM_MODEL_NAME", "my-vlm")
     monkeypatch.setenv("VALKEY_URL", "redis://valkey:6379/0")
@@ -22,7 +21,7 @@ _ALL_KEYS = {
     "VIRAG_RECONCILE_INTERVAL_SEC", "VIRAG_REVISION_DRAIN_TIMEOUT_SEC",
     "QDRANT_GRPC_PORT", "QDRANT_TIMEOUT_SEC", "QDRANT_MAX_RETRIES", "QDRANT_CHUNK_SIZE", "QDRANT_MAX_BATCH_CHUNKS",
     "VIRAG_API_KEY", "VIRAG_ADMIN_API_KEY", "TILER_API_KEY", "QDRANT_API_KEY", "RETRIEVER_TOP_K", "RETRIEVER_THRESHOLD",
-    "VIRAG_FRAMING_TEXT", "QDRANT_BASE_URL", "QDRANT_COLLECTION_NAME", "QDRANT_VECTOR_SIZE",
+    "VIRAG_FRAMING_TEXT", "QDRANT_BASE_URL", "QDRANT_COLLECTION_NAME",
     "QDRANT_DISTANCE_TYPE", "RETRIEVER_BASE_URL", "RETRIEVER_MODEL_NAME", "RETRIEVER_API_KEY",
     "RETRIEVER_BATCH_SIZE", "RETRIEVER_MAX_CONCURRENCY", "RETRIEVER_BULK_PRIORITY",
     "RETRIEVER_IMAGE_BATCHING", "VIRAG_ENROLL_BATCH_SIZE", "RETRIEVER_TIMEOUT_SEC", "TILER_BASE_URL", "TILER_TIMEOUT_SEC",
@@ -51,13 +50,12 @@ def test_defaults(monkeypatch):
     assert s.retriever_settings.signature_threshold == 0.01
     assert s.reconcile_settings.interval_sec == 3600
     assert s.rag_settings.framing_text == _DEFAULT_FRAMING_TEXT
-    assert s.qdrant_settings.vector_size == 768
     assert s.qdrant_settings.distance_type == Distance.COSINE
     assert s.vlm_settings.base_url == "http://vlm/v1"
     assert s.vlm_settings.model_name == "my-vlm"
 
 
-@pytest.mark.parametrize("missing", ["QDRANT_VECTOR_SIZE", "VLM_BASE_URL", "VLM_MODEL_NAME", "VALKEY_URL"])
+@pytest.mark.parametrize("missing", ["VLM_BASE_URL", "VLM_MODEL_NAME", "VALKEY_URL"])
 def test_required_vars(monkeypatch, missing):
     _base_env(monkeypatch)
     monkeypatch.delenv(missing, raising=False)

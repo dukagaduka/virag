@@ -155,8 +155,8 @@ which has to cover the upstream's longest silence.
   retried once as single-item requests, while transient failures retry the batch as-is.
   *Bulk* calls (enroll, reconcile, revision) are capped by `RETRIEVER_MAX_CONCURRENCY`
   and may carry a vLLM `priority`; chat queries bypass both, so an ingest never queues a
-  user's query. `check_connection()` also learns the vector size (checked against
-  `QDRANT_VECTOR_SIZE`), resolves image batching and verifies the bulk priority.
+  user's query. `check_connection()` also learns the vector size (the size of the
+  collection's vectors, §7), resolves image batching and verifies the bulk priority.
 - **`TilerClient`** — doc-tiler client, and everything virag knows about the tiler.
   `ingest_stream()` (the ingest `/enroll` consumes) yields typed events — `Begin`, a
   `Tile` per tile, `Committed`; an `error` event the tiler ends a stream with is raised
@@ -194,10 +194,13 @@ which has to cover the upstream's longest silence.
 `lifespan` wires everything and refuses to serve a half-working system:
 
 - Build all five clients from `Settings.from_env()`.
-- `ensure_collection()` on Qdrant; then `check_connection()` on retriever, tiler (which
-  also proves `TILER_API_KEY` and the metadata schema, below), VLM and Valkey. **Every dependency is fatal** — the service is useless without any one of
-  them, so a failed check aborts startup. The retriever's vector size must also equal
-  `QDRANT_VECTOR_SIZE` (`QdrantStore.check_vector_size`). Two processes starting on one empty Qdrant both try to create
+- `check_connection()` on the retriever, then `ensure_collection()` on Qdrant; then
+  `check_connection()` on tiler (which also proves `TILER_API_KEY` and the metadata
+  schema, below), VLM and Valkey. **Every dependency is fatal** — the service is useless
+  without any one of them, so a failed check aborts startup. No setting says how long
+  the vectors are: the retriever is asked first, an empty Qdrant gets a collection of
+  that size (logged), and a collection that holds vectors of another size was built
+  with another model — startup refuses it. Two processes starting on one empty Qdrant both try to create
   `<name>__v1` and to point the alias at it; whoever finds either step done by the other
   goes on to the next, so both start whichever is first at which.
 - **Binding** (`Binding.enforce`) — see [SECURITY.md](SECURITY.md): the Qdrant

@@ -25,7 +25,6 @@ x-virag: &virag
     QDRANT_BASE_URL: http://qdrant:6333
     QDRANT_API_KEY: load-qdrant-key
     QDRANT_COLLECTION_NAME: load
-    QDRANT_VECTOR_SIZE: 64
     VALKEY_URL: redis://:load-valkey-pass@valkey:6379/0
     RETRIEVER_BASE_URL: http://stub:8000/v1
     RETRIEVER_MODEL_NAME: stub-retriever

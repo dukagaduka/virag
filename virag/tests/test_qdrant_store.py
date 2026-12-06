@@ -168,20 +168,46 @@ def test_a_new_collection_is_indexed_by_doc_id_and_by_the_mark(monkeypatch):
     assert calls == [("c__v2", "doc_id", "keyword"), ("c__v2", "completed", "bool")]
 
 
-def test_the_retrievers_vectors_must_fit_the_collection():
-    store = _store()                                                    # QDRANT_VECTOR_SIZE = 4
+def test_an_empty_qdrant_gets_a_collection_of_the_retrievers_vector_size(caplog):
+    """Nothing says how long the vectors are but the retriever itself."""
+    store = _store()
+    store.vector_size = None                                            # not started yet
+    mapping: dict = {}
+    _aliases(store, mapping)
+    made = []
 
-    store.check_vector_size(4)
+    async def collection_exists(name):
+        return False
 
-    with pytest.raises(SettingsError, match="retriever returns 8-d vectors but QDRANT_VECTOR_SIZE is 4"):
-        store.check_vector_size(8)
+    async def create_collection(**kwargs):
+        made.append((kwargs["collection_name"], kwargs["vectors_config"].size, kwargs["vectors_config"].distance))
 
-    with pytest.raises(SettingsError):
-        store.check_vector_size(None)                                   # the retriever was never asked
+    async def alias_to(physical):
+        mapping["c"] = physical
+
+    async def get_collection(name):
+        vectors = SimpleNamespace(size=made[0][1], distance=made[0][2])
+
+        return SimpleNamespace(config=SimpleNamespace(params=SimpleNamespace(vectors=vectors)))
+
+    async def create_payload_index(**kwargs):
+        pass
+
+    store.qdrant.collection_exists = collection_exists
+    store.qdrant.create_collection = create_collection
+    store.qdrant.get_collection = get_collection
+    store.qdrant.create_payload_index = create_payload_index
+    store._alias_to = alias_to
+
+    with caplog.at_level("INFO"):
+        asyncio.run(store.ensure_collection(1024))
+
+    assert made == [("c__v1", 1024, Distance.COSINE)] and store.vector_size == 1024
+    assert "collection c__v1 created for 1024-d vectors, Cosine distance" in caplog.text
 
 
 @pytest.mark.parametrize("size, distance, told", [
-    (8, "Cosine", "holds 8-d vectors but QDRANT_VECTOR_SIZE is 4"),
+    (8, "Cosine", "holds 8-d vectors but the retriever returns 4-d ones"),
     (4, "Dot", "uses the Dot distance but QDRANT_DISTANCE_TYPE is Cosine"),
 ])
 def test_startup_refuses_a_collection_of_another_size_or_distance(monkeypatch, caplog, size, distance, told):
@@ -196,7 +222,7 @@ def test_startup_refuses_a_collection_of_another_size_or_distance(monkeypatch, c
     monkeypatch.setattr(store.qdrant, "get_collection", get_collection)
 
     with pytest.raises(SettingsError, match=told):
-        asyncio.run(store.ensure_collection())
+        asyncio.run(store.ensure_collection(4))
 
     assert "FATAL: Qdrant collection `c__v1`" in caplog.text
 
@@ -405,5 +431,5 @@ def test_startup_names_a_rejected_key_and_an_unreachable_qdrant(code, message):
     store.qdrant.get_aliases = get_aliases
 
     with pytest.raises(ApiError, match=message) as error:
-        asyncio.run(store.ensure_collection())
+        asyncio.run(store.ensure_collection(4))
     assert error.value.status_code == 503

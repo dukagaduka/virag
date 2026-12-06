@@ -58,7 +58,7 @@ comes up from virag's Compose file:
 cd virag/deploy/service
 cp .env.example .env && cp virag.env.example virag.env && cp tiler.env.example tiler.env
 cp configs/valkey.example.conf configs/valkey.conf && cp configs/qdrant.example.yaml configs/qdrant.yaml
-# replace every `dummy` (keys, passwords), set VLM_*, QDRANT_VECTOR_SIZE — see virag/docs/DEPLOYMENT.md
+# replace every `dummy` (keys, passwords), set VLM_* — see virag/docs/DEPLOYMENT.md
 docker compose up --build
 ```
 

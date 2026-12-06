@@ -340,7 +340,7 @@ def test_startup_is_refused_below_the_descriptors_the_settings_need(monkeypatch,
 
 def test_limits_come_from_the_environment(monkeypatch):
     for name, value in {
-        "QDRANT_VECTOR_SIZE": "4", "VALKEY_URL": "redis://v:6379/0", "VLM_BASE_URL": "http://vlm/v1", "VLM_MODEL_NAME": "vlm",
+        "VALKEY_URL": "redis://v:6379/0", "VLM_BASE_URL": "http://vlm/v1", "VLM_MODEL_NAME": "vlm",
         "VIRAG_MAX_CONCURRENT_CHATS": "200", "VIRAG_MAX_CONCURRENT_ENROLLS": "2",
     }.items():
         monkeypatch.setenv(name, value)
