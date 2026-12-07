@@ -130,12 +130,12 @@ class MultipartFields:
         self._parser = MultipartParser(
             options[b"boundary"],
             {
-                "on_part_begin": self._part_begin,
-                "on_header_field": self._header_field,
-                "on_header_value": self._header_value,
-                "on_header_end": self._header_end,
-                "on_part_data": self._part_data,
-                "on_part_end": self._part_end,
+                "on_part_begin": self._on_part_begin,
+                "on_header_field": self._on_header_field,
+                "on_header_value": self._on_header_value,
+                "on_header_end": self._on_header_end,
+                "on_part_data": self._on_part_data,
+                "on_part_end": self._on_part_end,
             },
         )
 
@@ -145,20 +145,20 @@ class MultipartFields:
         self._parser.write(chunk)
 
 
-    def _part_begin(self) -> None:
+    def _on_part_begin(self) -> None:
         self._name = None
         self._data = bytearray()
 
 
-    def _header_field(self, data: bytes, start: int, end: int) -> None:
+    def _on_header_field(self, data: bytes, start: int, end: int) -> None:
         self._header[0].extend(data[start:end])
 
 
-    def _header_value(self, data: bytes, start: int, end: int) -> None:
+    def _on_header_value(self, data: bytes, start: int, end: int) -> None:
         self._header[1].extend(data[start:end])
 
 
-    def _header_end(self) -> None:
+    def _on_header_end(self) -> None:
         field, value = bytes(self._header[0]), bytes(self._header[1])
         self._header = (bytearray(), bytearray())
 
@@ -171,7 +171,7 @@ class MultipartFields:
             self._name = options[b"name"].decode("utf-8", "replace")
 
 
-    def _part_data(self, data: bytes, start: int, end: int) -> None:
+    def _on_part_data(self, data: bytes, start: int, end: int) -> None:
         if self._name is None:
             return
 
@@ -181,6 +181,6 @@ class MultipartFields:
             raise ValueError(f"form field {self._name!r} is larger than {self.MAX_FIELD_BYTES} bytes")
 
 
-    def _part_end(self) -> None:
+    def _on_part_end(self) -> None:
         if self._name is not None:
             self.fields[self._name] = self._data.decode("utf-8", "replace")

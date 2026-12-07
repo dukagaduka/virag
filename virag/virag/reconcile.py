@@ -60,14 +60,14 @@ class Pass:
     deleted: int = 0                    # documents whose points were deleted
     indexed: int = 0                    # documents indexed from scratch
     busy: int = 0                       # documents left to the enroll holding them
-    failed: frozenset[str] = field(default_factory=frozenset)   # documents that could not be indexed
-    refused: str | None = None          # why the pass touched nothing
+    failed_doc_ids: frozenset[str] = field(default_factory=frozenset)   # documents that could not be indexed
+    refusal: str | None = None          # why the pass touched nothing
 
 
     @property
     def settled(self) -> bool:
         """The collection is what the tiler holds: the pass had nothing to do."""
-        return self.refused is None and not (self.deleted or self.indexed or self.busy or self.failed)
+        return self.refusal is None and not (self.deleted or self.indexed or self.busy or self.failed_doc_ids)
 
 
 class Reconciler:
@@ -98,7 +98,7 @@ class Reconciler:
         """The periodic pass over the serving collection, in the process that leads
         reconcile. Every process looks at the binding on the way: a retriever changed
         under a running process is found here."""
-        refused = await self.binding.check()
+        refusal = await self.binding.check()
 
         leads = await self.coordinator.lead_reconcile()
         metrics.RECONCILE_LEADER.set(int(leads))
@@ -109,7 +109,7 @@ class Reconciler:
             return
 
         with metrics.RECONCILE_SECONDS.time():
-            await self._pass(None, refused)
+            await self._pass(None, refusal)
 
 
     async def reconcile(self, *, collection: str | None = None) -> Pass:
@@ -121,37 +121,37 @@ class Reconciler:
     # ------------------------------------------------------------------ #
     # internals
     # ------------------------------------------------------------------ #
-    async def _pass(self, collection: str | None, refused: str | None) -> Pass:
-        """The pass itself; `refused` is what the binding said of the collection."""
-        if refused is not None:
-            log.error("reconcile: nothing is touched: %s", refused)
+    async def _pass(self, collection: str | None, refusal: str | None) -> Pass:
+        """The pass itself; `refusal` is what the binding said against the collection, if anything."""
+        if refusal is not None:
+            log.error("reconcile: nothing is touched: %s", refusal)
 
-            return Pass(refused=refused)
+            return Pass(refusal=refusal)
 
         target = collection or await self.store.serving_physical()
         shared = collection is None
 
         # The collection first, the tiler after: a document with points was in the tiler
         # before they were written, so the listing has it.
-        held = await self.store.completed_points(collection=target)
+        points_by_doc = await self.store.completed_points(collection=target)
         docs = await self.tiler.docs()
 
         wanted = {doc.doc_id: doc for doc in docs if doc.embeddable}
-        extra = sorted(set(held) - set(wanted))
-        missing = [doc for doc in wanted.values() if held.get(doc.doc_id, 0) != doc.tile_count]
+        extra_doc_ids = sorted(set(points_by_doc) - set(wanted))
+        missing_docs = [doc for doc in wanted.values() if points_by_doc.get(doc.doc_id, 0) != doc.tile_count]
 
-        deleted = await self._delete(extra, target, shared)
-        indexed, busy, failed = await self._index(missing, target, shared)
+        deleted = await self._delete(extra_doc_ids, target, shared)
+        indexed, busy, failed_doc_ids = await self._index(missing_docs, target, shared)
 
         metrics.RECONCILE_DOCS.labels("deleted").inc(deleted)
         metrics.RECONCILE_DOCS.labels("indexed").inc(indexed)
         metrics.RECONCILE_DOCS.labels("busy").inc(busy)
-        metrics.RECONCILE_DOCS.labels("failed").inc(len(failed))
+        metrics.RECONCILE_DOCS.labels("failed").inc(len(failed_doc_ids))
 
-        if deleted or indexed or busy or failed:
+        if deleted or indexed or busy or failed_doc_ids:
             log.info(
                 "reconcile: %s: %d doc(s) deleted, %d indexed, %d left to their enrolls, %d failed",
-                target, deleted, indexed, busy, len(failed),
+                target, deleted, indexed, busy, len(failed_doc_ids),
             )
 
         return Pass(
@@ -160,32 +160,32 @@ class Reconciler:
             deleted=deleted,
             indexed=indexed,
             busy=busy,
-            failed=frozenset(failed),
+            failed_doc_ids=frozenset(failed_doc_ids),
         )
 
 
-    async def _delete(self, extra: list[str], target: str, shared: bool) -> int:
+    async def _delete(self, extra_doc_ids: list[str], target: str, shared: bool) -> int:
         """Delete the points of documents the tiler does not hold to be indexed. On the
         serving collection they are held first and the tiler is listed again: one that
         came back meanwhile — enrolled again between the listing and the hold — keeps
         its points, and one being enrolled right now is its enroll's."""
-        if not extra:
+        if not extra_doc_ids:
             return 0
 
         if not shared:
-            await self.store.delete_by_docs(extra, collection=target)
+            await self.store.delete_by_docs(extra_doc_ids, collection=target)
 
-            return len(extra)
+            return len(extra_doc_ids)
 
         deleted = 0
 
-        for batch in chunked(iter(extra), self.BATCH):
-            async with self.coordinator.holding(batch) as taken:
-                back = {doc.doc_id for doc in await self.tiler.docs() if doc.embeddable}
-                gone = sorted(taken - back)
+        for batch in chunked(iter(extra_doc_ids), self.BATCH):
+            async with self.coordinator.holding(batch) as held_doc_ids:
+                doc_ids_back = {doc.doc_id for doc in await self.tiler.docs() if doc.embeddable}
+                gone_doc_ids = sorted(held_doc_ids - doc_ids_back)
 
-                await self.store.delete_by_docs(gone, collection=target)
-                deleted += len(gone)
+                await self.store.delete_by_docs(gone_doc_ids, collection=target)
+                deleted += len(gone_doc_ids)
 
         if deleted:
             log.warning("reconcile: deleted the points of %d doc(s) the tiler no longer serves", deleted)
@@ -193,33 +193,33 @@ class Reconciler:
         return deleted
 
 
-    async def _index(self, missing: list[TilerDoc], target: str, shared: bool) -> tuple[int, int, set[str]]:
+    async def _index(self, missing_docs: list[TilerDoc], target: str, shared: bool) -> tuple[int, int, set[str]]:
         """Index the documents the collection does not hold whole, a batch at a time.
         Returns how many were indexed, how many were left to the enrolls holding them,
         and which failed."""
-        indexed, busy, failed = 0, 0, set()
+        indexed, busy, failed_doc_ids = 0, 0, set()
 
-        for batch in chunked(iter(missing), self.BATCH):
+        for batch in chunked(iter(missing_docs), self.BATCH):
             if not shared:
-                lost = await self._write(batch, target)
+                failed_in_batch = await self._write(batch, target)
 
             else:
-                async with self.coordinator.holding(doc.doc_id for doc in batch) as taken:
-                    busy += len(batch) - len(taken)
+                async with self.coordinator.holding(doc.doc_id for doc in batch) as held_doc_ids:
+                    busy += len(batch) - len(held_doc_ids)
 
                     # Held, they cannot change: what an enroll finished since the look is whole now.
-                    now = await self.store.completed_points(doc_ids=sorted(taken), collection=target)
-                    batch = [doc for doc in batch if doc.doc_id in taken and now.get(doc.doc_id, 0) != doc.tile_count]
+                    points_now = await self.store.completed_points(doc_ids=sorted(held_doc_ids), collection=target)
+                    batch = [doc for doc in batch if doc.doc_id in held_doc_ids and points_now.get(doc.doc_id, 0) != doc.tile_count]
 
-                    lost = await self._write(batch, target)
+                    failed_in_batch = await self._write(batch, target)
 
-            indexed += len(batch) - len(lost)
-            failed |= lost
+            indexed += len(batch) - len(failed_in_batch)
+            failed_doc_ids |= failed_in_batch
 
-        if failed:
-            log.error("reconcile: %d doc(s) could not be indexed and stay out of the search: %s", len(failed), sorted(failed)[:20])
+        if failed_doc_ids:
+            log.error("reconcile: %d doc(s) could not be indexed and stay out of the search: %s", len(failed_doc_ids), sorted(failed_doc_ids)[:20])
 
-        return indexed, busy, failed
+        return indexed, busy, failed_doc_ids
 
 
     async def _write(self, docs: list[TilerDoc], target: str) -> set[str]:

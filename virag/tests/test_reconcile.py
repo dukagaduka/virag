@@ -100,7 +100,7 @@ def test_a_doc_the_collection_lacks_is_indexed_from_the_stored_tiles():
     assert tiler.get_tile_calls == [("new", 0), ("new", 1), ("new", 2)]
     assert all(upsert["collection"] == "c__v1" for upsert in store.upserts)
     assert tiler.metadata_patches == []                                 # nothing is noted in the tiler
-    assert (done.indexed, done.failed, done.settled) == (1, frozenset(), False)
+    assert (done.indexed, done.failed_doc_ids, done.settled) == (1, frozenset(), False)
 
 
 @pytest.mark.parametrize("seen, unmarked", [
@@ -190,7 +190,7 @@ def test_a_doc_that_cannot_be_indexed_stays_out_of_the_search_and_the_rest_go_on
     done = _pass(store, tiler)
 
     assert store.indexed() == {"good": 1}                               # no point of "bad" is seen
-    assert (done.indexed, done.failed) == (1, frozenset({"bad"}))
+    assert (done.indexed, done.failed_doc_ids) == (1, frozenset({"bad"}))
 
 
 def test_the_documents_are_held_a_batch_at_a_time_and_released(monkeypatch):
@@ -229,7 +229,7 @@ def test_a_pass_touches_nothing_when_the_binding_does_not_hold(caplog):
 
     done = _pass(store, tiler, binding=binding)
 
-    assert done.refused == "the tiler serves volume vol-2 now" and not done.settled
+    assert done.refusal == "the tiler serves volume vol-2 now" and not done.settled
     assert store.deletes == [] and store.upserts == []
     assert any("nothing is touched" in record.message for record in caplog.records)
 

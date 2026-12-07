@@ -242,7 +242,7 @@ def test_a_revision_that_cannot_keep_its_job_is_stopped_and_drops_its_build():
     assert status["state"] == "failed" and "Valkey has not answered" in status["error"]
     assert not hasattr(store, "swapped_to")
     assert store.dropped == ["c__v2"]
-    assert coordinator._held == {}                                      # and the job is let go of
+    assert coordinator._holds == {}                                      # and the job is let go of
 
 
 def test_second_job_is_rejected_while_running():

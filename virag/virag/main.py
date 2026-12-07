@@ -190,14 +190,14 @@ async def lifespan(app: FastAPI):
         )
         stack.push_async_callback(revision.close)
 
-        async def upkeep() -> None:
+        async def run_upkeep() -> None:
             """What a process does at startup and then on the reconcile interval: bring the
             serving collection to what the tiler holds (in the process leading reconcile)."""
             with RequestId.scope("upkeep"):
                 await reconciler.run()
 
         # Repair what an earlier crash left before serving.
-        await upkeep()
+        await run_upkeep()
 
         # A collection embedded from another render_version answers chat with
         # RENDER_VERSION_MISMATCH until rebuilt; with the flag on it is rebuilt right away.
@@ -205,7 +205,7 @@ async def lifespan(app: FastAPI):
 
         # Registered last, so it is cancelled first — before the clients it uses close.
         upkeep_task = asyncio.create_task(
-            every(settings.reconcile_settings.interval_sec, upkeep, name="periodic upkeep")
+            every(settings.reconcile_settings.interval_sec, run_upkeep, name="periodic upkeep")
         )
         stack.push_async_callback(cancel, upkeep_task)
 

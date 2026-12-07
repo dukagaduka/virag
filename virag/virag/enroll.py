@@ -134,14 +134,14 @@ class Enroller:
         build nobody else writes; docs that fail are retried once in per-document
         batches, so a doc that merely shared a batch with a broken one recovers. Returns
         the doc_ids that still failed: their points stay unmarked."""
-        failed = await self._reembed_pass(docs, collection)
+        failed_doc_ids = await self._reembed_pass(docs, collection)
 
-        if not failed:
-            return failed
+        if not failed_doc_ids:
+            return failed_doc_ids
 
-        log.warning("reembed: retrying %d failed doc(s)", len(failed))
+        log.warning("reembed: retrying %d failed doc(s)", len(failed_doc_ids))
 
-        return await self._reembed_pass([doc for doc in docs if doc.doc_id in failed], collection, per_doc=True)
+        return await self._reembed_pass([doc for doc in docs if doc.doc_id in failed_doc_ids], collection, per_doc=True)
 
 
     # ------------------------------------------------------------------ #
@@ -172,12 +172,12 @@ class Enroller:
                 try:
                     await self.store.delete_by_doc(doc_id, collection=collection)
 
-                    enrolled, committed = await self._write(begin, events, collection)
+                    enrolled, commit = await self._write(begin, events, collection)
 
                     # Only now does a search see the document, and it sees it whole.
                     await self.store.mark_completed([doc_id], collection=collection)
 
-                    await self._follow_the_alias(TilerDoc(doc_id, begin.doc_type, committed.tile_count, begin.render_version), collection)
+                    await self._follow_the_alias(TilerDoc(doc_id, begin.doc_type, commit.tile_count, begin.render_version), collection)
 
                 except (Exception, asyncio.CancelledError):
                     # Stopped counts as failed: nothing of an enroll that did not end is kept.
@@ -190,7 +190,7 @@ class Enroller:
             "doc_id": doc_id,
             "doc_type": begin.doc_type,
             "render_version": begin.render_version,
-            "tile_count": committed.tile_count,
+            "tile_count": commit.tile_count,
             "enrolled": enrolled,
         }
 

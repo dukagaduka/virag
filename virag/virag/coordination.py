@@ -79,7 +79,7 @@ class LockLost(ApiError):
 
 
 @dataclass(slots=True, eq=False)
-class Held:
+class Hold:
     """What one piece of work holds: the names of its locks, until when they are this
     process's for sure, and the deadline of the work running under them."""
 
@@ -118,7 +118,7 @@ class Coordinator:
         }
 
         # What this process holds now: lock name → what it was taken with.
-        self._held: dict[str, Held] = {}
+        self._holds: dict[str, Hold] = {}
 
 
     # ------------------------------------------------------------------ #
@@ -136,8 +136,8 @@ class Coordinator:
 
     async def close(self) -> None:
         """Release what is still held — the reconcile lead — so nobody waits out the TTL."""
-        for held in self._all_held():
-            await self._release(held)
+        for hold in self._all_holds():
+            await self._release(hold)
 
 
     # ------------------------------------------------------------------ #
@@ -154,17 +154,17 @@ class Coordinator:
 
         The document is held before the alias is resolved; an enroll that finds the alias
         moved when it is done indexes its document into the collection then serving."""
-        held = await self._take([self._enroll_key(doc_id)])
+        hold = await self._take([self._enroll_key(doc_id)])
 
-        if not held.names:
+        if not hold.names:
             raise EnrollInProgress(doc_id)
 
         try:
-            async with self._under(held):
+            async with self._under(hold):
                 yield await self.store.serving_physical()
 
         finally:
-            await self._release(held)
+            await self._release(hold)
 
 
     @asynccontextmanager
@@ -173,19 +173,19 @@ class Coordinator:
         which writes or deletes the points of a whole batch of them. Yields the ones it
         took; a document held already — its enroll is running — is left out, and is
         that enroll's to finish. The body is stopped (LockLost) when they cannot be kept."""
-        held = await self._take([self._enroll_key(doc_id) for doc_id in doc_ids])
+        hold = await self._take([self._enroll_key(doc_id) for doc_id in doc_ids])
 
         try:
-            async with self._under(held):
-                yield {name.removeprefix(self._enroll_key("")) for name in held.names}
+            async with self._under(hold):
+                yield {name.removeprefix(self._enroll_key("")) for name in hold.names}
 
         finally:
-            await self._release(held)
+            await self._release(hold)
 
 
     def holds_enroll(self, doc_id: str) -> bool:
         """Before the rollback delete: the document is still this process's."""
-        return self._holds(self._enroll_key(doc_id))
+        return self._is_held(self._enroll_key(doc_id))
 
 
     async def enrolling_now(self) -> dict[str, str]:
@@ -204,10 +204,10 @@ class Coordinator:
         repoint, before the abandoned collection is dropped: one of them may still be
         writing into it, while whoever takes a document from now on resolves the restored
         one. False if the timeout ran out first."""
-        waited = await self.enrolling_now()
+        enrolls_in_flight = await self.enrolling_now()
 
-        def busy(now: dict[str, str]) -> bool:
-            return any(now.get(doc_id) == holder for doc_id, holder in waited.items())
+        def busy(enrolls_now: dict[str, str]) -> bool:
+            return any(enrolls_now.get(doc_id) == holder for doc_id, holder in enrolls_in_flight.items())
 
         try:
             async with asyncio.timeout(timeout):
@@ -236,26 +236,26 @@ class Coordinator:
     async def revising(self):
         """Run the job in the body under `revision:on`, taken with `acquire_revision`:
         it is stopped (LockLost) when the job cannot be kept."""
-        held = self._held.get(REVISION_ON)
+        hold = self._holds.get(REVISION_ON)
 
-        if held is None:
+        if hold is None:
             raise LockLost(REVISION_ON, "the job is not this process's")
 
-        async with self._under(held):
+        async with self._under(hold):
             yield
 
 
     def owns_revision(self) -> bool:
         """Before the alias is moved or a collection dropped: the job is still this process's."""
-        return self._holds(REVISION_ON)
+        return self._is_held(REVISION_ON)
 
 
     async def release_revision(self) -> None:
         """Release `revision:on` if this process holds it."""
-        held = self._held.get(REVISION_ON)
+        hold = self._holds.get(REVISION_ON)
 
-        if held is not None:
-            await self._release(held)
+        if hold is not None:
+            await self._release(hold)
 
 
     async def set_status(self, status: dict) -> None:
@@ -291,14 +291,14 @@ class Coordinator:
     async def lead_reconcile(self) -> bool:
         """Whether this process runs the reconcile pass: it leads already, or takes the
         free lead. The lead is held while the leader lives and Valkey answers it."""
-        held = self._held.get(RECONCILE_ON)
+        hold = self._holds.get(RECONCILE_ON)
 
-        if held is not None:
-            if self._valid(held):
+        if hold is not None:
+            if self._valid(hold):
                 return True
 
             # Ran out while Valkey was away: taken anew, like anybody would.
-            self._forget(held)
+            self._forget(hold)
 
         return bool((await self._take([RECONCILE_ON])).names)
 
@@ -306,42 +306,42 @@ class Coordinator:
     # ------------------------------------------------------------------ #
     # internals: taking, keeping, releasing
     # ------------------------------------------------------------------ #
-    async def _take(self, names: Iterable[str]) -> Held:
+    async def _take(self, names: Iterable[str]) -> Hold:
         """Take the locks of `names` that are free. What comes back holds the ones taken
         — none, when every one of them is held, by this process or by another."""
-        free = [name for name in names if name not in self._held]
+        free_names = [name for name in names if name not in self._holds]
         asked_at = self._now()
 
-        taken = await self.valkey.set_nx_each(free, self.token, self.ttl)
+        was_taken = await self.valkey.set_nx_each(free_names, self.token, self.ttl)
 
-        held = Held(frozenset(name for name, ok in zip(free, taken) if ok), asked_at + self.ttl)
+        hold = Hold(frozenset(name for name, ok in zip(free_names, was_taken) if ok), asked_at + self.ttl)
 
-        for name in held.names:
-            self._held[name] = held
+        for name in hold.names:
+            self._holds[name] = hold
 
-        return held
+        return hold
 
 
-    async def _release(self, held: Held) -> None:
+    async def _release(self, hold: Hold) -> None:
         """Let go of what is held. Never raises: a lock Valkey cannot be told to drop
         runs out by itself."""
         try:
             # Past its time it is nobody's to delete: the name may be held anew by now —
             # by this very process too, under the same token.
-            if self._valid(held):
-                await self.valkey.delete_ifeq_each(sorted(held.names), self.token)
+            if self._valid(hold):
+                await self.valkey.delete_ifeq_each(sorted(hold.names), self.token)
 
         except ApiError as e:
-            log.warning("%s: cannot release (%s); it runs out by itself within %gs", self._said(held), e.message, self.ttl)
+            log.warning("%s: cannot release (%s); it runs out by itself within %gs", self._said(hold), e.message, self.ttl)
 
         finally:
-            self._forget(held)
+            self._forget(hold)
 
 
     async def _renew(self) -> None:
         """One round of renewals: everything held, in one round trip. Never raises."""
-        asked = [held for held in self._all_held() if not held.lost]
-        names = sorted(name for held in asked for name in held.names)
+        renewed_holds = [hold for hold in self._all_holds() if not hold.lost]
+        names = sorted(name for hold in renewed_holds for name in hold.names)
 
         if not names:
             return
@@ -349,7 +349,7 @@ class Coordinator:
         asked_at = self._now()
 
         try:
-            kept = dict(zip(names, await self.valkey.set_ifeq_each(names, self.token, self.token, self.ttl)))
+            kept_by_name = dict(zip(names, await self.valkey.set_ifeq_each(names, self.token, self.token, self.ttl)))
 
         except ApiError as e:
             metrics.LOCK_RENEW_FAILURES.inc()
@@ -357,84 +357,84 @@ class Coordinator:
 
             return
 
-        for held in asked:
-            if any(self._held.get(name) is not held for name in held.names):
+        for hold in renewed_holds:
+            if any(self._holds.get(name) is not hold for name in hold.names):
                 continue                                        # released meanwhile
 
-            if all(kept[name] for name in held.names):
-                held.until = asked_at + self.ttl
+            if all(kept_by_name[name] for name in hold.names):
+                hold.until = asked_at + self.ttl
 
             else:
-                held.lost = True
-                log.error("%s: no longer this process's — it ran out, or was removed; the work under it is stopped", self._said(held))
+                hold.lost = True
+                log.error("%s: no longer this process's — it ran out, or was removed; the work under it is stopped", self._said(hold))
 
-            self._rewatch(held)
+            self._rewatch(hold)
 
 
     @asynccontextmanager
-    async def _under(self, held: Held):
+    async def _under(self, hold: Hold):
         """Run the body under what is held. It is stopped when that cannot be kept: the
         body is cancelled where it waits, what it cleans up on the way out runs, and
         LockLost is raised in its place."""
         try:
-            async with asyncio.timeout_at(self._deadline(held)) as held.watch:
+            async with asyncio.timeout_at(self._deadline(hold)) as hold.watch:
                 yield
 
         except TimeoutError:
-            if not held.watch.expired():
+            if not hold.watch.expired():
                 raise                                           # a deadline of the body's own
 
             metrics.LOCKS_LOST.inc()
 
-            if self._valid(held):
-                raise LockLost(self._said(held), f"Valkey has not answered for {self.ttl * self.STOP_AFTER:g} s") from None
+            if self._valid(hold):
+                raise LockLost(self._said(hold), f"Valkey has not answered for {self.ttl * self.STOP_AFTER:g} s") from None
 
-            raise LockLost(self._said(held), "its lock ran out under this process") from None
+            raise LockLost(self._said(hold), "its lock ran out under this process") from None
 
         finally:
-            held.watch = None
+            hold.watch = None
 
 
-    def _rewatch(self, held: Held) -> None:
-        """Move the deadline of the work under `held` to where its locks now allow."""
-        if held.watch is not None and not held.watch.expired():
-            held.watch.reschedule(self._deadline(held))
+    def _rewatch(self, hold: Hold) -> None:
+        """Move the deadline of the work under `hold` to where its locks now allow."""
+        if hold.watch is not None and not hold.watch.expired():
+            hold.watch.reschedule(self._deadline(hold))
 
 
-    def _deadline(self, held: Held) -> float:
-        """When the work under `held` is stopped, unless a renewal comes first."""
-        if held.lost:
+    def _deadline(self, hold: Hold) -> float:
+        """When the work under `hold` is stopped, unless a renewal comes first."""
+        if hold.lost:
             return self._now()
 
-        return held.until - self.ttl * (1 - self.STOP_AFTER)
+        return hold.until - self.ttl * (1 - self.STOP_AFTER)
 
 
-    def _holds(self, name: str) -> bool:
-        held = self._held.get(name)
+    def _is_held(self, name: str) -> bool:
+        hold = self._holds.get(name)
 
-        return held is not None and self._valid(held)
+        return hold is not None and self._valid(hold)
 
 
-    def _valid(self, held: Held) -> bool:
+    def _valid(self, hold: Hold) -> bool:
         """The locks are this process's for sure: nobody may have taken them."""
-        return not held.lost and self._now() < held.until
+        return not hold.lost and self._now() < hold.until
 
 
-    def _forget(self, held: Held) -> None:
-        for name in held.names:
-            if self._held.get(name) is held:
-                del self._held[name]
+    def _forget(self, hold: Hold) -> None:
+        for name in hold.names:
+            if self._holds.get(name) is hold:
+                del self._holds[name]
 
 
-    def _all_held(self) -> list[Held]:
+    def _all_holds(self) -> list[Hold]:
         """Everything held, each piece of work's once."""
-        return list({id(held): held for held in self._held.values()}.values())
+        return list({id(hold): hold for hold in self._holds.values()}.values())
 
 
     @staticmethod
-    def _said(held: Held) -> str:
+    def _said(hold: Hold) -> str:
         """What is held, for a log line or an error."""
-        names = sorted(held.names)
+        names = sorted(hold.names)
 
         return names[0] if len(names) == 1 else f"{names[0]} and {len(names) - 1} more"
 

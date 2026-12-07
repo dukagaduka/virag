@@ -134,28 +134,28 @@ class RevisionManager:
         when that collection was embedded from another render_version than the tiler's
         or by another retriever than the one this process talks to."""
         async def prepare():
-            abandoned, restored = await self.store.resolve()
-            if restored is None:
+            abandoned_collection, restored_collection = await self.store.resolve()
+            if restored_collection is None:
                 raise conflict("No previous collection to roll back to")
 
             render_version = await self.tiler.render_version()
-            meta = await self.store.get_collection_metadata(collection=restored)
+            meta = await self.store.get_collection_metadata(collection=restored_collection)
 
             if meta.get("render_version") != render_version:
                 raise conflict(
-                    f"Previous collection {restored} was embedded from "
+                    f"Previous collection {restored_collection} was embedded from "
                     f"render_version {meta.get('render_version')} but the tiler renders "
                     f"{render_version}; chat would answer RENDER_VERSION_MISMATCH",
                 )
 
             if not self.binding.fits(meta):
                 raise conflict(
-                    f"Previous collection {restored} was built by another retriever "
+                    f"Previous collection {restored_collection} was built by another retriever "
                     f"({meta.get('retriever_model')}) than the one RETRIEVER_BASE_URL serves now; "
                     f"chat would answer {self.binding.RETRIEVER_MISMATCH}",
                 )
 
-            return self._rollback(abandoned, restored)
+            return self._rollback(abandoned_collection, restored_collection)
 
         return await self._launch("rollback", prepare)
 
@@ -167,15 +167,15 @@ class RevisionManager:
         another process already runs it; otherwise the mismatch is logged and left to
         POST /revision."""
         render_version = await self.tiler.render_version()
-        embedded = (await self.store.get_collection_metadata()).get("render_version")
+        collection_version = (await self.store.get_collection_metadata()).get("render_version")
 
-        if embedded == render_version:
+        if collection_version == render_version:
             return
 
         log.warning(
             "render_version mismatch: the collection was embedded from %s but the tiler "
             "renders %s; chat answers RENDER_VERSION_MISMATCH until it is rebuilt (%s)",
-            embedded,
+            collection_version,
             render_version,
             "starting the revision" if auto else "POST /revision",
         )
@@ -238,12 +238,12 @@ class RevisionManager:
             await self.coordinator.release_revision()
             raise
 
-        self._task = asyncio.create_task(self._guarded(job))
+        self._task = asyncio.create_task(self._run_guarded(job))
 
         return self.status
 
 
-    async def _guarded(self, job) -> None:
+    async def _run_guarded(self, job) -> None:
         """Run a job and record its outcome; a failure never escapes the task. A job
         that stops before its alias move is failed and has changed nothing; one that
         stops after is degraded — the alias stays moved, and what the collection now
@@ -291,9 +291,9 @@ class RevisionManager:
     async def _revise(self, render_version: str) -> None:
         store = self.store
 
-        old, stale_previous = await store.resolve()
+        old_collection, stale_previous = await store.resolve()
 
-        target = await store.create_revision_collection(old)
+        target = await store.create_revision_collection(old_collection)
 
         # What the build is made from, whatever the collection it replaces was.
         await store.set_collection_metadata({"render_version": render_version, **self.binding.stamp()}, collection=target)
@@ -309,45 +309,45 @@ class RevisionManager:
             reembedded = 0
 
             for _ in range(self.BUILD_PASSES):
-                last = await self.reconciler.reconcile(collection=target)
-                reembedded += last.indexed
+                last_pass = await self.reconciler.reconcile(collection=target)
+                reembedded += last_pass.indexed
 
-                await self._update(total=last.listed, skipped=last.listed - last.wanted, reembedded=reembedded)
+                await self._update(total=last_pass.listed, skipped=last_pass.listed - last_pass.wanted, reembedded=reembedded)
 
-                if last.refused is not None or last.settled:
+                if last_pass.refusal is not None or last_pass.settled:
                     break
 
-            if last.refused is not None:
+            if last_pass.refusal is not None:
                 # Not the collection the job set out to build any more — the tiler's
                 # render changed, or the retriever.
-                self._finish("failed", error=f"{last.refused}; alias not swapped")
+                self._finish("failed", error=f"{last_pass.refusal}; alias not swapped")
 
                 return
 
-            failed = last.failed
+            failed_doc_ids = last_pass.failed_doc_ids
 
             # Incomplete or quarantined docs have no servable tiles; leave them for a re-enroll.
-            metrics.REVISION_DOCS.labels("skipped").inc(last.listed - last.wanted)
+            metrics.REVISION_DOCS.labels("skipped").inc(last_pass.listed - last_pass.wanted)
             metrics.REVISION_DOCS.labels("reembedded").inc(reembedded)
-            metrics.REVISION_DOCS.labels("reembed_failed").inc(len(failed))
+            metrics.REVISION_DOCS.labels("reembed_failed").inc(len(failed_doc_ids))
 
-            if failed:
+            if failed_doc_ids:
                 # A swap would silently drop these docs from search; keep the old one serving.
                 self._finish(
                     "failed",
                     error="documents failed to re-embed; alias not swapped",
-                    failed_doc_ids=sorted(failed),
+                    failed_doc_ids=sorted(failed_doc_ids),
                 )
 
                 return
 
             # The vectors must match what the tiler renders now, not when the job began.
-            current = await self.tiler.render_version()
-            if current != render_version:
+            tiler_version = await self.tiler.render_version()
+            if tiler_version != render_version:
                 self._finish(
                     "failed",
                     error=f"the tiler's render_version changed during the build "
-                          f"({render_version} → {current}); alias not swapped",
+                          f"({render_version} → {tiler_version}); alias not swapped",
                 )
 
                 return
@@ -358,9 +358,9 @@ class RevisionManager:
 
                 return
 
-            await store.swap_alias(target, old, stale_previous)
+            await store.swap_alias(target, old_collection, stale_previous)
             swapped = True
-            log.info("revision: alias now → %s (previous %s retained)", target, old)
+            log.info("revision: alias now → %s (previous %s retained)", target, old_collection)
 
         finally:
             if not swapped:
@@ -392,53 +392,53 @@ class RevisionManager:
             log.error("revision: cannot drop aborted build %s: %r", target, e)
 
 
-    async def _rollback(self, abandoned: str, restored: str) -> None:
+    async def _rollback(self, abandoned_collection: str, restored_collection: str) -> None:
         store = self.store
 
-        await self._update(collection=restored, abandoned=abandoned, phase="repointing")
+        await self._update(collection=restored_collection, abandoned=abandoned_collection, phase="repointing")
 
         if not self.coordinator.owns_revision():
             self._finish("failed", error="the job was lost (its lock ran out); alias not repointed")
 
             return
 
-        await store.rollback_alias(restored)
-        log.warning("rollback: alias now → %s; dropping %s once the enrolls in flight are done", restored, abandoned)
+        await store.rollback_alias(restored_collection)
+        log.warning("rollback: alias now → %s; dropping %s once the enrolls in flight are done", restored_collection, abandoned_collection)
 
         self._alias_moved = True
         await self._update(phase="syncing")
 
         # What was enrolled since the restored collection stopped serving exists only in
         # the abandoned one — and in the tiler.
-        last = await self.reconciler.reconcile()
+        last_pass = await self.reconciler.reconcile()
 
         # An enroll in flight at the repoint may still be writing into the abandoned
         # collection: it must not lose it mid-write. Done, it follows the alias by itself.
         if not await self.coordinator.drain(self.drain_timeout):
-            log.warning("rollback: enrolls that may be writing into %s still running after %ss", abandoned, self.drain_timeout)
+            log.warning("rollback: enrolls that may be writing into %s still running after %ss", abandoned_collection, self.drain_timeout)
 
-        await store.drop_collection(abandoned)
+        await store.drop_collection(abandoned_collection)
 
-        self._conclude(last)
+        self._conclude(last_pass)
 
 
-    def _conclude(self, last: Pass) -> None:
+    def _conclude(self, last_pass: Pass) -> None:
         """Close a job whose alias has moved by the pass that followed the move."""
-        self.status["synced"] = last.indexed
+        self.status["synced"] = last_pass.indexed
 
-        metrics.REVISION_DOCS.labels("synced").inc(last.indexed)
-        metrics.REVISION_DOCS.labels("sync_failed").inc(len(last.failed))
-        log.info("%s: done, %d doc(s) indexed after the alias move", self.status["kind"], last.indexed)
+        metrics.REVISION_DOCS.labels("synced").inc(last_pass.indexed)
+        metrics.REVISION_DOCS.labels("sync_failed").inc(len(last_pass.failed_doc_ids))
+        log.info("%s: done, %d doc(s) indexed after the alias move", self.status["kind"], last_pass.indexed)
 
-        if last.refused is not None:
+        if last_pass.refusal is not None:
             # The alias has moved; the periodic pass goes on from here once it may.
-            self._finish("degraded", error=last.refused)
+            self._finish("degraded", error=last_pass.refusal)
 
             return
 
-        if last.failed:
+        if last_pass.failed_doc_ids:
             # The alias has moved; these docs stay out of the search until a pass indexes them.
-            self._finish("degraded", sync_failed_doc_ids=sorted(last.failed))
+            self._finish("degraded", sync_failed_doc_ids=sorted(last_pass.failed_doc_ids))
 
             return
 

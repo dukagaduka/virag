@@ -351,8 +351,8 @@ def stalled(coordinator: Coordinator) -> None:
     its own clock says so."""
     ran_out(coordinator)
 
-    for held in coordinator._all_held():
-        held.until = float("-inf")
+    for hold in coordinator._all_holds():
+        hold.until = float("-inf")
 
 
 @dataclass(slots=True)

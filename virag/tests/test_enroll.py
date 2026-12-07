@@ -45,7 +45,7 @@ def _enroll(client):
     )
 
 
-def _held(client) -> dict:
+def _holds(client) -> dict:
     """doc_id -> the token holding it, as Valkey has it."""
     values = client.app.state.coordinator.valkey.values
 
@@ -75,7 +75,7 @@ def test_enroll_success(make_client):
     # A point carries what fetching and checking its tile takes, and no metadata.
     assert set(up["payloads"][0]) == {"doc_id", "tile_num", "image_hash", "render_version"}
     assert up["payloads"][0]["image_hash"]                              # carried for integrity
-    assert _held(client) == {}                                          # the document is released
+    assert _holds(client) == {}                                          # the document is released
 
 
 def test_enroll_missing_name_is_422(make_client):
@@ -296,7 +296,7 @@ def test_enroll_of_a_document_being_enrolled_is_409(make_client):
     assert (r.status_code, r.json()["error"]["code"]) == (409, "ENROLL_IN_PROGRESS")
     assert store.deletes == [] and store.upserts == []                # nothing of the doc is touched
     assert tiler.metadata_patches == []
-    assert _held(client) == {"doc-a": other.token}                    # and it stays the other's
+    assert _holds(client) == {"doc-a": other.token}                    # and it stays the other's
 
 
 def test_a_document_whose_holder_died_is_enrolled_once_its_lock_ran_out(make_client):
@@ -308,7 +308,7 @@ def test_a_document_whose_holder_died_is_enrolled_once_its_lock_ran_out(make_cli
     r = _enroll(client)
 
     assert r.status_code == 200 and r.json()["enrolled"] == 2
-    assert _held(client) == {}
+    assert _holds(client) == {}
 
 
 def test_a_failed_enroll_releases_the_document(make_client):
@@ -320,7 +320,7 @@ def test_a_failed_enroll_releases_the_document(make_client):
     store.upsert = boom
 
     assert _enroll(client).status_code == 500
-    assert _held(client) == {}
+    assert _holds(client) == {}
 
 
 def test_a_failed_enroll_that_lost_the_document_deletes_nothing(make_client):
@@ -341,7 +341,7 @@ def test_a_failed_enroll_that_lost_the_document_deletes_nothing(make_client):
 
     assert r.status_code == 500
     assert store.deletes == ["doc-a"]                                 # the start clear; no rollback delete
-    assert _held(client) == {"doc-a": other.token}
+    assert _holds(client) == {"doc-a": other.token}
 
 
 def test_an_enroll_that_cannot_keep_its_document_is_stopped_and_rolled_back(make_client):
@@ -370,7 +370,7 @@ def test_an_enroll_that_cannot_keep_its_document_is_stopped_and_rolled_back(make
     assert "Valkey has not answered" in r.json()["error"]["message"]
     assert seen == {"its own when it was stopped": True}
     assert store.deletes == ["doc-a", "doc-a"]                        # the start clear, and the rollback
-    assert coordinator._held == {}
+    assert coordinator._holds == {}
 
 
 def test_an_enroll_whose_client_went_away_is_rolled_back():
@@ -415,7 +415,7 @@ def test_enroll_that_cannot_give_the_metadata_keeps_existing_points(make_client)
 
     assert r.status_code == 503
     assert store.deletes == []                                        # the doc still reads as enrolled: its points stay
-    assert _held(client) == {}
+    assert _holds(client) == {}
 
 
 def test_an_ingest_that_failed_before_the_metadata_patch_answers_with_its_own_error(make_client):
@@ -440,7 +440,7 @@ def test_an_ingest_that_failed_before_the_metadata_patch_answers_with_its_own_er
 
     assert r.status_code == 502
     assert r.json()["error"]["details"] == {"tiler_code": "DECODE_FAILED"}
-    assert store.deletes == [] and _held(client) == {}                 # nothing was begun here
+    assert store.deletes == [] and _holds(client) == {}                 # nothing was begun here
 
 
 def test_a_doc_gone_from_the_tiler_while_its_stream_goes_on_fails_the_patch(make_client):
@@ -516,7 +516,7 @@ def test_an_enroll_leaves_its_document_whole_in_the_collection_that_serves_when_
     assert store.indexed("c__v1") == {"doc-a": 2}                       # where it was writing: the rollback target keeps it
     assert store.indexed("c__v2") == {"doc-a": 2}                       # where the search looks now
     assert tiler.get_tile_calls == [("doc-a", 0), ("doc-a", 1)]         # from the tiler's stored tiles
-    assert _held(client) == {}
+    assert _holds(client) == {}
 
 
 def test_an_enroll_whose_alias_did_not_move_asks_the_tiler_for_nothing_more(make_client):

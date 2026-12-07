@@ -157,7 +157,7 @@ def test_work_is_stopped_while_its_lock_still_holds_when_valkey_does_not_answer(
     assert "Valkey has not answered" in lost.message and "enroll:doc" in lost.message
     assert TTL * 0.7 < took < TTL                                       # at four fifths of the ttl
     assert seen == {"its own while it cleans up": True}
-    assert a._held == {}                                                # and it holds nothing any more
+    assert a._holds == {}                                                # and it holds nothing any more
 
 
 def test_an_outage_shorter_than_that_stops_nothing():
@@ -240,7 +240,7 @@ def test_a_deadline_or_a_cancellation_of_the_works_own_is_not_a_lost_lock():
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        return dict(a.valkey.values), dict(a._held)
+        return dict(a.valkey.values), dict(a._holds)
 
     assert asyncio.run(go()) == ({}, {})                                # released both times
 
@@ -257,7 +257,7 @@ def test_a_lock_valkey_cannot_be_told_to_drop_runs_out_by_itself():
         await asyncio.sleep(0.08)
 
         async with b.enrolling("doc"):                                  # free again, without anybody doing anything
-            return left, dict(a._held)
+            return left, dict(a._holds)
 
     assert asyncio.run(go()) == (True, {})
 
@@ -273,7 +273,7 @@ def test_nothing_is_taken_while_valkey_is_unreachable():
     with pytest.raises(ApiError) as exc:
         asyncio.run(go())
 
-    assert exc.value.status_code == 503 and a._held == {}
+    assert exc.value.status_code == 503 and a._holds == {}
 
 
 def test_close_releases_what_is_still_held():
@@ -285,7 +285,7 @@ def test_close_releases_what_is_still_held():
 
     asyncio.run(go())
 
-    assert a.valkey.values == {} and a._held == {}
+    assert a.valkey.values == {} and a._holds == {}
 
 
 # ---------------------------------------------------------------------------
@@ -497,7 +497,7 @@ def test_the_job_is_stopped_when_it_cannot_be_kept():
     with pytest.raises(LockLost):
         asyncio.run(_kept(a, work))
 
-    assert seen == {"its own while it drops the build": True} and a._held == {}
+    assert seen == {"its own while it drops the build": True} and a._holds == {}
 
 
 def test_a_job_that_was_never_taken_does_not_run():

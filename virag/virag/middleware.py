@@ -40,8 +40,8 @@ class RequestMetrics:
         started = time.monotonic()
         # The route is known only once the router has matched it, so the gauge counts
         # under the asked path's own label only if it is a route.
-        entered = self._known(scope)
-        metrics.INFLIGHT.labels(entered).inc()
+        route_at_entry = self._known(scope)
+        metrics.INFLIGHT.labels(route_at_entry).inc()
 
         try:
             await self.app(scope, receive, record)
@@ -49,7 +49,7 @@ class RequestMetrics:
         finally:
             route = self._route(scope)
 
-            metrics.INFLIGHT.labels(entered).dec()
+            metrics.INFLIGHT.labels(route_at_entry).dec()
             metrics.REQUESTS.labels(route, status).inc()
             metrics.REQUEST_SECONDS.labels(route).observe(time.monotonic() - started)
 
