@@ -24,10 +24,10 @@ from typing import Any, ClassVar
 import pymupdf
 from PIL import Image
 
-from ..models import DocType
-from .geometry import Tile, resized_height
-from .params import RenderParams
-from .pixels import DecodeError, EmptyDocument, RenderTooLarge, crop_rows, fit_width, open_image
+from tiler.models import DocType
+from tiler.render.geometry import Tile, resized_height
+from tiler.render.params import RenderParams
+from tiler.render.pixels import DecodeError, EmptyDocument, RenderTooLarge, crop_rows, fit_width, open_image
 
 
 class DocumentReader(ABC):

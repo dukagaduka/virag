@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Request
 
-from ..models import DocList, DocSummary, SearchRequest
+from tiler.models import DocList, DocSummary, SearchRequest
 
 router = APIRouter()
 

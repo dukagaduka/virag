@@ -8,10 +8,10 @@ import orjson
 from fastapi import APIRouter, File, Form, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 
-from ..errors import bad_request, too_large, unprocessable
-from ..models import DocType, IngestResult
-from ..store.blobs import Incoming
-from .deps import ERROR_RESPONSES, ndjson_response
+from tiler.errors import bad_request, too_large, unprocessable
+from tiler.models import DocType, IngestResult
+from tiler.store.blobs import Incoming
+from tiler.api.deps import ERROR_RESPONSES, ndjson_response
 
 router = APIRouter()
 

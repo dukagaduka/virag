@@ -18,7 +18,7 @@ from typing import Any, ClassVar, Iterable
 import orjson
 import yaml
 
-from .errors import unprocessable
+from tiler.errors import unprocessable
 
 log = logging.getLogger("tiler.metadata")
 

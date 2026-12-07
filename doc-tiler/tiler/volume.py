@@ -15,10 +15,10 @@ from __future__ import annotations
 import logging
 import os
 
-from .config import Settings
-from .metadata import MetadataSchema
-from .store.blobs import BlobStore
-from .store.meta import MetaStore, ServiceMeta
+from tiler.config import Settings
+from tiler.metadata import MetadataSchema
+from tiler.store.blobs import BlobStore
+from tiler.store.meta import MetaStore, ServiceMeta
 
 log = logging.getLogger("tiler.volume")
 

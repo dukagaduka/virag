@@ -6,7 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Request
 
-from .deps import ERROR_RESPONSES
+from tiler.api.deps import ERROR_RESPONSES
 
 router = APIRouter()
 

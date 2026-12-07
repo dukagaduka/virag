@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..config import MAX_SUPERSAMPLE, GeometrySettings, PixelSettings
-from .geometry import Tiling
+from tiler.config import MAX_SUPERSAMPLE, GeometrySettings, PixelSettings
+from tiler.render.geometry import Tiling
 
 
 @dataclass(frozen=True)

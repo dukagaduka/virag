@@ -19,8 +19,8 @@ import shutil
 import tempfile
 from typing import Any, AsyncIterator
 
-from ..config import RenderSettings
-from ..metrics import BROWSER_RECYCLES
+from tiler.config import RenderSettings
+from tiler.metrics import BROWSER_RECYCLES
 
 log = logging.getLogger("tiler.browser")
 

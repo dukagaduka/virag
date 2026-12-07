@@ -7,9 +7,9 @@ import re
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import StreamingResponse
 
-from ..errors import ApiError
-from ..media import extension_for
-from .deps import ERROR_RESPONSES
+from tiler.errors import ApiError
+from tiler.media import extension_for
+from tiler.api.deps import ERROR_RESPONSES
 
 router = APIRouter()
 

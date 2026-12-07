@@ -38,13 +38,13 @@ import os
 import time
 from typing import Any, AsyncIterator
 
-from . import metrics
-from .config import RevisionSettings
-from .errors import ApiError, conflict
-from .render.renderer import Renderer
-from .store.blobs import BlobStore
-from .store.meta import DocRow, MetaStore, TileRow
-from .tiles import Tiles
+from tiler import metrics
+from tiler.config import RevisionSettings
+from tiler.errors import ApiError, conflict
+from tiler.render.renderer import Renderer
+from tiler.store.blobs import BlobStore
+from tiler.store.meta import DocRow, MetaStore, TileRow
+from tiler.tiles import Tiles
 
 log = logging.getLogger("tiler.revision")
 

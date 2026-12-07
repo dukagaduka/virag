@@ -14,9 +14,9 @@ import io
 
 from PIL import Image, ImageOps
 
-from ..config import JPEG_PROGRESSIVE, JPEG_SUBSAMPLING
-from .geometry import resized_height
-from .types import EncodedImage
+from tiler.config import JPEG_PROGRESSIVE, JPEG_SUBSAMPLING
+from tiler.render.geometry import resized_height
+from tiler.render.types import EncodedImage
 
 # Memory is bounded per render worker (TILER_RENDER_WORKER_MEMORY), so Pillow's own
 # pixel-count guard would only reject documents the worker can afford.

@@ -13,16 +13,16 @@ import logging
 from contextlib import aclosing
 from typing import AsyncIterator
 
-from . import events, metrics
-from .config import RenderSettings
-from .errors import bad_request, conflict, gone, not_found
-from .hashing import sha256_hex
-from .render.geometry import Tile
-from .render.renderer import Renderer
-from .render.types import RenderedTile
-from .store.blobs import BlobStore
-from .store.cache import AsyncLRU
-from .store.meta import DocRow, MetaStore, TileRow
+from tiler import events, metrics
+from tiler.config import RenderSettings
+from tiler.errors import bad_request, conflict, gone, not_found
+from tiler.hashing import sha256_hex
+from tiler.render.geometry import Tile
+from tiler.render.renderer import Renderer
+from tiler.render.types import RenderedTile
+from tiler.store.blobs import BlobStore
+from tiler.store.cache import AsyncLRU
+from tiler.store.meta import DocRow, MetaStore, TileRow
 
 log = logging.getLogger("tiler.tiles")
 

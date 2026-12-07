@@ -7,28 +7,28 @@ from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import Depends, FastAPI
 
-from . import __version__, metrics
-from .api import docs as docs_api
-from .api import ingest as ingest_api
-from .api import metadata as metadata_api
-from .api import ops as ops_api
-from .api import revision as revision_api
-from .api import search as search_api
-from .api import tiles as tiles_api
-from .api.deps import require_api_key, require_serving
-from .capture import UrlCapture
-from .config import ConfigError, Settings, configure_logging
-from .errors import install_error_handlers
-from .ingest import Ingester
-from .metadata import MetadataSchema, SchemaError
-from .render.pool import RenderPool
-from .render.params import RenderParams
-from .render.renderer import Renderer
-from .request_id import RequestId
-from .responses import OrjsonResponse
-from .revision import Revision
-from .tiles import Tiles
-from .volume import GeometryMismatch, Volume
+from tiler import __version__, metrics
+from tiler.api import docs as docs_api
+from tiler.api import ingest as ingest_api
+from tiler.api import metadata as metadata_api
+from tiler.api import ops as ops_api
+from tiler.api import revision as revision_api
+from tiler.api import search as search_api
+from tiler.api import tiles as tiles_api
+from tiler.api.deps import require_api_key, require_serving
+from tiler.capture import UrlCapture
+from tiler.config import ConfigError, Settings, configure_logging
+from tiler.errors import install_error_handlers
+from tiler.ingest import Ingester
+from tiler.metadata import MetadataSchema, SchemaError
+from tiler.render.pool import RenderPool
+from tiler.render.params import RenderParams
+from tiler.render.renderer import Renderer
+from tiler.request_id import RequestId
+from tiler.responses import OrjsonResponse
+from tiler.revision import Revision
+from tiler.tiles import Tiles
+from tiler.volume import GeometryMismatch, Volume
 
 log = logging.getLogger("tiler")
 

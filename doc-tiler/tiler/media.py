@@ -7,8 +7,8 @@ happens in the render workers.
 
 from __future__ import annotations
 
-from .errors import unprocessable, unsupported_media
-from .models import DocType
+from tiler.errors import unprocessable, unsupported_media
+from tiler.models import DocType
 
 MIME_BY_TYPE = {
     DocType.PDF: "application/pdf",

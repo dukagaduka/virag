@@ -8,12 +8,12 @@ from __future__ import annotations
 
 import logging
 
-from . import metrics
-from .config import CaptureSettings
-from .errors import forbidden
-from .render.pool import RenderPool
-from .ssrf import BlockedTarget, SsrfPolicy
-from .ssrf_proxy import GuardProxy
+from tiler import metrics
+from tiler.config import CaptureSettings
+from tiler.errors import forbidden
+from tiler.render.pool import RenderPool
+from tiler.ssrf import BlockedTarget, SsrfPolicy
+from tiler.ssrf_proxy import GuardProxy
 
 log = logging.getLogger("tiler.capture")
 

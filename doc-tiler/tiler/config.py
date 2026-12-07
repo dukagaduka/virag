@@ -24,7 +24,7 @@ import orjson
 from pydantic import Field, ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from .request_id import RequestIdLog
+from tiler.request_id import RequestIdLog
 
 # Pixel-tier constants that are not env-tunable but do change output bytes.
 RESIZE_FILTER = "LANCZOS"

@@ -6,8 +6,8 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query, Request
 
-from ..responses import OrjsonResponse
-from .deps import ERROR_RESPONSES
+from tiler.responses import OrjsonResponse
+from tiler.api.deps import ERROR_RESPONSES
 
 router = APIRouter()
 

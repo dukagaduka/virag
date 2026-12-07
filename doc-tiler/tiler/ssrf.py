@@ -14,7 +14,7 @@ import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .config import CaptureSettings
+from tiler.config import CaptureSettings
 
 
 class BlockedTarget(Exception):

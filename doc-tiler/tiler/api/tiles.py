@@ -7,7 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from .deps import ERROR_RESPONSES, ndjson_response
+from tiler.api.deps import ERROR_RESPONSES, ndjson_response
 
 router = APIRouter()
 

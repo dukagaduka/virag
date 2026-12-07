@@ -19,7 +19,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Hashable
 
-from .. import metrics
+from tiler import metrics
 
 
 @dataclass(slots=True, eq=False)

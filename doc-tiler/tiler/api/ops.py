@@ -11,10 +11,10 @@ from typing import Any
 
 from fastapi import APIRouter, Request, Response
 
-from .. import __version__
-from .. import metrics as m
-from ..models import MetadataSchemaModel
-from ..responses import OrjsonResponse
+from tiler import __version__
+from tiler import metrics as m
+from tiler.models import MetadataSchemaModel
+from tiler.responses import OrjsonResponse
 
 router = APIRouter()
 keyed_router = APIRouter()

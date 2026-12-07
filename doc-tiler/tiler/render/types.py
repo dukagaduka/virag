@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..hashing import sha256_hex
-from .geometry import Tile
+from tiler.hashing import sha256_hex
+from tiler.render.geometry import Tile
 
 
 @dataclass(frozen=True, slots=True)

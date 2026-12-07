@@ -9,8 +9,8 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .request_id import RequestId
-from .responses import OrjsonResponse
+from tiler.request_id import RequestId
+from tiler.responses import OrjsonResponse
 
 log = logging.getLogger("tiler.errors")
 

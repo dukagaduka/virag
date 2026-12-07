@@ -12,8 +12,8 @@ from fastapi import Request, Security
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from .. import events
-from ..errors import ApiError, not_ready, unauthorized
+from tiler import events
+from tiler.errors import ApiError, not_ready, unauthorized
 
 log = logging.getLogger("tiler.api")
 

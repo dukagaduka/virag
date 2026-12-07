@@ -22,14 +22,14 @@ from collections import deque
 from itertools import islice
 from typing import AsyncIterator, Iterator
 
-from ..models import DocType
-from . import pixels
-from .browser import Tab
-from .geometry import Tile
-from .pool import RenderPool
-from .readers import READERS
-from .types import EncodedImage, RenderedTile
-from .worker import Worker
+from tiler.models import DocType
+from tiler.render import pixels
+from tiler.render.browser import Tab
+from tiler.render.geometry import Tile
+from tiler.render.pool import RenderPool
+from tiler.render.readers import READERS
+from tiler.render.types import EncodedImage, RenderedTile
+from tiler.render.worker import Worker
 
 
 class Document(ABC):

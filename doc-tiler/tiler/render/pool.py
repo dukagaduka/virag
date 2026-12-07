@@ -23,14 +23,14 @@ from typing import Any, AsyncIterator, Callable
 
 import pebble
 
-from .. import metrics
-from ..config import RenderSettings
-from ..errors import ApiError, bad_gateway, gateway_timeout, unprocessable
-from ..store.cache import AsyncLRU
-from . import pixels
-from .browser import BrowserPool, BrowserUnavailable, RenderFailure, RenderTimeout
-from .params import RenderParams
-from .worker import Worker
+from tiler import metrics
+from tiler.config import RenderSettings
+from tiler.errors import ApiError, bad_gateway, gateway_timeout, unprocessable
+from tiler.store.cache import AsyncLRU
+from tiler.render import pixels
+from tiler.render.browser import BrowserPool, BrowserUnavailable, RenderFailure, RenderTimeout
+from tiler.render.params import RenderParams
+from tiler.render.worker import Worker
 
 log = logging.getLogger("tiler.render.pool")
 

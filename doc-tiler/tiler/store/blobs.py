@@ -23,7 +23,7 @@ from typing import AsyncIterable, AsyncIterator, BinaryIO
 
 import anyio
 
-from ..errors import not_found
+from tiler.errors import not_found
 
 
 @dataclass(frozen=True)

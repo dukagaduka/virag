@@ -23,10 +23,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Literal
 
-from .. import metrics
-from ..models import DocType
-from .documents import DOCUMENTS, Document
-from .pool import RenderPool
+from tiler import metrics
+from tiler.models import DocType
+from tiler.render.documents import DOCUMENTS, Document
+from tiler.render.pool import RenderPool
 
 Purpose = Literal["ingest", "revise", "tiles"]
 

@@ -18,7 +18,7 @@ import contextlib
 import logging
 from typing import Iterable
 
-from .ssrf import BlockedTarget, SsrfPolicy
+from tiler.ssrf import BlockedTarget, SsrfPolicy
 
 log = logging.getLogger("tiler.ssrf_proxy")
 

@@ -22,8 +22,8 @@ from typing import Any, ClassVar, Literal
 
 import orjson
 
-from .models import DocType
-from .render.types import RenderedTile
+from tiler.models import DocType
+from tiler.render.types import RenderedTile
 
 
 class Event:

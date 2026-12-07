@@ -21,11 +21,11 @@ from typing import Any, Iterable, Sequence
 import aiosqlite
 import orjson
 
-from ..errors import bad_request, not_found
-from ..hashing import is_doc_id
-from ..metadata import MetadataSchema, MetadataViolation
-from ..models import DocType, SearchFilter
-from ..render.types import RenderedTile
+from tiler.errors import bad_request, not_found
+from tiler.hashing import is_doc_id
+from tiler.metadata import MetadataSchema, MetadataViolation
+from tiler.models import DocType, SearchFilter
+from tiler.render.types import RenderedTile
 
 @dataclass(frozen=True)
 class ServiceMeta:

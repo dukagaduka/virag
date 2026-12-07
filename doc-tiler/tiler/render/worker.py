@@ -14,12 +14,12 @@ from __future__ import annotations
 import resource
 from typing import Any, Callable, ClassVar
 
-from ..models import DocType
-from .geometry import Tile
-from .params import RenderParams
-from .pixels import DecodeError, RenderTooLarge, to_jpeg
-from .readers import READERS, DocumentReader
-from .types import EncodedImage
+from tiler.models import DocType
+from tiler.render.geometry import Tile
+from tiler.render.params import RenderParams
+from tiler.render.pixels import DecodeError, RenderTooLarge, to_jpeg
+from tiler.render.readers import READERS, DocumentReader
+from tiler.render.types import EncodedImage
 
 
 class Worker:

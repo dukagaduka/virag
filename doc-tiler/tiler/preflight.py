@@ -12,9 +12,9 @@ import asyncio
 import logging
 import sys
 
-from .config import ConfigError, Settings, configure_logging
-from .metadata import MetadataSchema, SchemaError
-from .volume import GeometryMismatch, Volume
+from tiler.config import ConfigError, Settings, configure_logging
+from tiler.metadata import MetadataSchema, SchemaError
+from tiler.volume import GeometryMismatch, Volume
 
 log = logging.getLogger("tiler.preflight")
 
