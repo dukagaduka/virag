@@ -157,15 +157,15 @@ class Ingester:
                 effective_type = doc_type
                 mime = media.mime_of(doc_type, await self.blobs.head(upload))
 
-            existing = await self.store.get_doc(upload.doc_id)
+            row = await self.store.get_doc(upload.doc_id)
 
             # Same hash, same bytes: a doc that is stored and servable is not rendered again.
-            if existing is not None and existing.servable(self.render_version):
+            if row is not None and row.servable(self.render_version):
                 metrics.INGESTS.labels(doc_type=effective_type, result="idempotent").inc()
-                stream = self.tiles.replay(existing, render=replay)
+                stream = self.tiles.replay(row, render=replay)
 
             else:
-                stream = self._render_into_store(upload, effective_type, source_url, mime, metadata, existing)
+                stream = self._render_into_store(upload, effective_type, source_url, mime, metadata, row)
 
             try:
                 async with aclosing(stream):
@@ -188,7 +188,7 @@ class Ingester:
         source_url: str | None,
         mime: str,
         metadata: dict[str, Any] | None,
-        existing: DocRow | None,
+        row: DocRow | None,
     ) -> AsyncIterator[events.Event]:
         """Render an upload and commit it, ending with `Committed`.
 
@@ -201,7 +201,7 @@ class Ingester:
         """
         doc_id = upload.doc_id
 
-        if existing is None:
+        if row is None:
             if metadata is not None:
                 metadata = self.schema.validated(metadata)
 
@@ -218,7 +218,7 @@ class Ingester:
             if not created:  # another request inserted the row first
                 raise self._in_progress(doc_id)
 
-        elif not existing.complete:
+        elif not row.complete:
             raise self._in_progress(doc_id)
 
         begin = events.Begin(doc_id, effective_type, source_url, self.render_version)
@@ -251,7 +251,7 @@ class Ingester:
             committed = True
 
         finally:
-            if existing is None and not committed:
+            if row is None and not committed:
                 with anyio.CancelScope(shield=True):
                     await self.store.delete_doc(doc_id)
 

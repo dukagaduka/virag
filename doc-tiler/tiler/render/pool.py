@@ -169,13 +169,13 @@ class RenderPool:
             return await self._submit(fn, args)
 
         except pebble.ProcessExpired as exc:
-            self._replaced("worker_died", exc)
+            self._record_restart("worker_died", exc)
 
         try:
             return await self._submit(fn, args)
 
         except pebble.ProcessExpired as exc:
-            self._replaced("worker_died", exc)
+            self._record_restart("worker_died", exc)
 
             raise unprocessable(
                 "rendering this document crashes the render worker", "RENDER_CRASHED"
@@ -195,7 +195,7 @@ class RenderPool:
                 return await asyncio.wrap_future(pool.schedule(fn, args, timeout=timeout))
 
             except TimeoutError:
-                self._replaced("timeout")
+                self._record_restart("timeout")
 
                 raise gateway_timeout(
                     f"rendering took longer than TILER_RENDER_TIMEOUT_SEC={timeout}", "RENDER_TIMEOUT"
@@ -253,8 +253,8 @@ class RenderPool:
         )
 
 
-    def _replaced(self, reason: str, exc: BaseException | None = None) -> None:
-        """Account for a worker pebble killed or lost and replaced."""
+    def _record_restart(self, reason: str, exc: BaseException | None = None) -> None:
+        """Count a worker pebble killed or lost and replaced, and say so in the log."""
         self.worker_restarts += 1
         metrics.WORKER_RESTARTS.labels(reason=reason).inc()
 

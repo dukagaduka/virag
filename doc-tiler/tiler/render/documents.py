@@ -216,7 +216,7 @@ class MhtmlDocument(Document):
 
     async def _cut(self) -> list[Tile]:
         async with self.pool.browser_errors():
-            height = await (await self._opened()).height()
+            height = await (await self._open_tab()).height()
 
         # A page captured whole is as tall as its capture, not as its CSS height.
         if height <= self.pool.settings.safe_fullpage_px:
@@ -241,7 +241,7 @@ class MhtmlDocument(Document):
 
         for tile in tiles:
             async with self.pool.browser_errors():
-                png = await (await self._opened()).clip(tile.offset, tile.height)
+                png = await (await self._open_tab()).clip(tile.offset, tile.height)
 
             encoded.append(await self.pool.run(pixels.encode_strip, png, p.tile_width, p.jpeg_quality, bulk=self.bulk))
 
@@ -260,7 +260,7 @@ class MhtmlDocument(Document):
         return super()._batches(tiles) if self._whole else [[tile] for tile in tiles]
 
 
-    async def _opened(self) -> Tab:
+    async def _open_tab(self) -> Tab:
         """The archive loaded in a Chromium tab, opened on first use."""
         if self._tab is None:
             self._tab = await self._stack.enter_async_context(self.pool.browser.open_mhtml(self.path))
@@ -275,7 +275,7 @@ class MhtmlDocument(Document):
 
 
     async def _capture_full_page(self) -> bytes:
-        return await (await self._opened()).full_png()
+        return await (await self._open_tab()).full_png()
 
 
 # The document class of each stored document type.

@@ -60,9 +60,9 @@ async def ingest_document(
             state.ingester.stream(doc_type=doc_type, upload=upload, url=url, metadata=parsed)
         )
 
-    committed = await state.ingester.ingest(doc_type=doc_type, upload=upload, url=url, metadata=parsed)
+    commit = await state.ingester.ingest(doc_type=doc_type, upload=upload, url=url, metadata=parsed)
 
-    return IngestResult(**committed.payload())
+    return IngestResult(**commit.payload())
 
 
 # --------------------------------------------------------------------------- #

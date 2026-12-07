@@ -54,19 +54,19 @@ class Worker:
     @classmethod
     def cut(cls, doc_type: DocType, path: str) -> tuple[int, list[Tile]]:
         """Task: the height of the document image and the tiles it is cut into."""
-        return cls.process.on(doc_type, path, lambda reader: reader.cut())
+        return cls.process.run_on(doc_type, path, lambda reader: reader.cut())
 
 
     @classmethod
     def render(cls, doc_type: DocType, path: str, tiles: list[Tile]) -> list[EncodedImage]:
         """Task: read and encode the given tiles of one document, in order."""
-        return cls.process.on(doc_type, path, lambda reader: [cls.encode(reader, tile) for tile in tiles])
+        return cls.process.run_on(doc_type, path, lambda reader: [cls.encode(reader, tile) for tile in tiles])
 
 
     # ------------------------------------------------------------------ #
     # the worker
     # ------------------------------------------------------------------ #
-    def on(self, doc_type: DocType, path: str, work: Callable[[DocumentReader], Any]) -> Any:
+    def run_on(self, doc_type: DocType, path: str, work: Callable[[DocumentReader], Any]) -> Any:
         """Run `work` on the worker's reader of this document — opened now, unless the
         last task left it open — mapping memory exhaustion. A failure never names the
         file: the library that could not read it puts its path into the message, and

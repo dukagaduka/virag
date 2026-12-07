@@ -179,15 +179,15 @@ def test_a_worker_keeps_its_reader_while_the_document_stays(tmp_path):
     worker = Worker(PARAMS)
 
     try:
-        _, tiles = worker.on(DocType.PDF, pdf, lambda reader: reader.cut())
+        _, tiles = worker.run_on(DocType.PDF, pdf, lambda reader: reader.cut())
         reader = worker.reader
         assert isinstance(reader, PdfReader) and reader._doc is not None
 
-        worker.on(DocType.PDF, pdf, lambda reader: [Worker.encode(reader, tile) for tile in tiles[:1]])
+        worker.run_on(DocType.PDF, pdf, lambda reader: [Worker.encode(reader, tile) for tile in tiles[:1]])
         assert worker.reader is reader                                # the PDF stayed parsed
         assert reader._drawn is None                                  # its pixels did not
 
-        assert worker.on(DocType.IMG, png, lambda reader: reader.cut()) == (656, [Tile(0, 0, 656)])
+        assert worker.run_on(DocType.IMG, png, lambda reader: reader.cut()) == (656, [Tile(0, 0, 656)])
         assert isinstance(worker.reader, ImageReader)
         assert reader._doc is None                                    # closed for the next document
 
@@ -202,7 +202,7 @@ def test_a_failure_never_names_the_file(tmp_path, doc_type, name):
     worker = Worker(PARAMS)
 
     with pytest.raises(DecodeError) as exc:
-        worker.on(doc_type, path, lambda reader: reader.cut())
+        worker.run_on(doc_type, path, lambda reader: reader.cut())
 
     assert "the document" in str(exc.value)
     assert path not in str(exc.value) and str(tmp_path) not in str(exc.value)

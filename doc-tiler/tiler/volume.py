@@ -82,17 +82,17 @@ class Volume:
             await store.create_tables()
             meta = await cls._bind(store, settings)
 
-            created = await store.create_metadata_indexes(schema.index_statements())
-            dropped = await store.drop_stale_metadata_indexes({f.index_name for f in schema.fields})
+            created_indexes = await store.create_metadata_indexes(schema.index_statements())
+            dropped_indexes = await store.drop_stale_metadata_indexes({f.index_name for f in schema.fields})
 
         except BaseException:
             await store.close()
             raise
 
-        log.debug("index statements: %s", created)
+        log.debug("index statements: %s", created_indexes)
 
-        if dropped:
-            log.info("dropped stale metadata index(es) %s", dropped)
+        if dropped_indexes:
+            log.info("dropped stale metadata index(es) %s", dropped_indexes)
 
         return cls(store, blobs, meta)
 
@@ -127,11 +127,11 @@ class Volume:
         mismatch raises GeometryMismatch (both fatal); a render_version change is the
         revision's to resolve (see tiler/revision.py) and only logged here.
         """
-        missing = await store.missing_columns()
+        missing_columns = await store.missing_columns()
 
-        if missing:
+        if missing_columns:
             message = (
-                f"FATAL: volume was created by an older tiler and lacks {missing}; it is not "
+                f"FATAL: volume was created by an older tiler and lacks {missing_columns}; it is not "
                 "migrated in place. Refusing to start. Point TILER_DB_PATH/TILER_BLOB_DIR at "
                 "a fresh volume and re-ingest."
             )

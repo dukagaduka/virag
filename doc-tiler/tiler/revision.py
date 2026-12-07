@@ -97,7 +97,7 @@ class Revision:
         return {**self._status, "serving": self.serving}
 
 
-    async def at_startup(self) -> None:
+    async def decide_at_startup(self) -> None:
         """At startup: serve right away, start the revision, or wait for POST /revision."""
         stale = await self.store.count_revisable(self.render_version)
         self._status = {
@@ -148,7 +148,7 @@ class Revision:
             "quarantined_doc_ids": [],
             "quarantined_total": self._status.get("quarantined_total", 0),
         }
-        self._task = asyncio.create_task(self._guarded(self._revise(force)))
+        self._task = asyncio.create_task(self._run_guarded(self._revise(force)))
 
         return self.status
 
@@ -167,7 +167,7 @@ class Revision:
             pass
 
 
-    async def _guarded(self, job) -> None:
+    async def _run_guarded(self, job) -> None:
         """Run the job and record its outcome; a failure never escapes the task."""
         try:
             await job
@@ -206,7 +206,7 @@ class Revision:
 
             finally:
                 slots.release()
-                self._progress()
+                self._report_progress()
 
         try:
             async with asyncio.TaskGroup() as group:
@@ -324,7 +324,7 @@ class Revision:
         self._status["backup"] = path
 
 
-    def _progress(self) -> None:
+    def _report_progress(self) -> None:
         """Refresh the ETA and log done/total, rate and ETA every PROGRESS_EVERY_SEC."""
         total = self._status["total"] or 0
         done = self._status["revised"] + self._status["quarantined"]

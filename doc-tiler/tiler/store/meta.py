@@ -779,6 +779,7 @@ class MetaStore:
     async def _open(database: str, **options: Any) -> aiosqlite.Connection:
         """Open a connection whose rows are addressed by column name."""
         connection = aiosqlite.connect(database, **options)
+
         # aiosqlite runs SQLite on a plain (non-daemon) thread; if startup aborts
         # before close(), a non-daemon thread would wedge interpreter shutdown.
         connection.daemon = True

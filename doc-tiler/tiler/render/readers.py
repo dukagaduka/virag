@@ -294,17 +294,17 @@ class ImageReader(DocumentReader):
 
     def cut(self) -> tuple[int, list[Tile]]:
         """The resized image cut top to bottom."""
-        height = self._fitted().height
+        height = self._fit_image().height
 
         return height, self.params.tiling.cut(height)
 
 
     def read(self, y0: int, y1: int) -> Image.Image:
         """Rows `[y0, y1)` of the resized image."""
-        return crop_rows(self._fitted(), y0, y1, "tile")
+        return crop_rows(self._fit_image(), y0, y1, "tile")
 
 
-    def _fitted(self) -> Image.Image:
+    def _fit_image(self) -> Image.Image:
         """The decoded image at tile width."""
         if self._image is None:
             width = self.params.tile_width
