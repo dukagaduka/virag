@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 
+import anyio
 import pytest
 from conftest import base_env, ingest_tiles, mhtml_form, running_app
 
@@ -185,3 +186,47 @@ async def test_url_ingest_end_to_end(tmp_path):
             assert original.headers["content-type"].startswith("multipart/related")
     finally:
         server.close()
+
+
+async def _cancel_while_holding_a_context(browser, *, kill_chromium: bool = False) -> None:
+    """Take a Chromium context inside a scope and cancel the scope — the way Starlette
+    cancels a stream its client dropped: every await after that is cancelled again."""
+    entered = anyio.Event()
+
+    async def hold() -> None:
+        async with browser._context():
+            entered.set()
+            await anyio.sleep_forever()
+
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as group:
+            group.start_soon(hold)
+            await entered.wait()
+            assert browser._inflight == 1
+
+            if kill_chromium:
+                await browser._browser.close()
+
+            group.cancel_scope.cancel()
+
+
+async def test_a_cancelled_request_releases_its_context(browser_env):
+    """A context held by a cancelled request is closed and counted out: a count that
+    stays up would keep the next recycle of Chromium waiting for ever."""
+    async with running_app(browser_env) as (client, state):
+        browser = state.pool.browser
+
+        await _cancel_while_holding_a_context(browser)
+
+        assert browser._inflight == 0
+        assert browser._browser.contexts == []
+
+
+async def test_a_cancelled_request_releases_its_context_of_a_dead_chromium(browser_env):
+    """The same when Chromium is gone by then: closing the context must not hang."""
+    async with running_app(browser_env) as (client, state):
+        browser = state.pool.browser
+
+        await _cancel_while_holding_a_context(browser, kill_chromium=True)
+
+        assert browser._inflight == 0

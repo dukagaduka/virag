@@ -19,6 +19,8 @@ import shutil
 import tempfile
 from typing import Any, AsyncIterator
 
+import anyio
+
 from tiler.config import RenderSettings
 from tiler.metrics import BROWSER_RECYCLES
 
@@ -251,13 +253,17 @@ class BrowserPool:
                 yield ctx
 
             finally:
-                if ctx is not None:
-                    with contextlib.suppress(Exception):
-                        await ctx.close()
+                # Shielded: a request cancelled by its scope (a stream its client dropped)
+                # is cancelled again at every await, and a context left counted in keeps
+                # the next recycle waiting for ever.
+                with anyio.CancelScope(shield=True):
+                    if ctx is not None:
+                        with contextlib.suppress(Exception):
+                            await ctx.close()
 
-                async with self._cond:
-                    self._inflight -= 1
-                    self._cond.notify_all()
+                    async with self._cond:
+                        self._inflight -= 1
+                        self._cond.notify_all()
 
 
     async def _load(self, ctx: Any, url: str) -> Tab:
