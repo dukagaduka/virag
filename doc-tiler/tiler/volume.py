@@ -180,7 +180,7 @@ class Volume:
             # Pixel tier: no serving until the stored docs are revised to the new version.
             log.warning(
                 "render_version changed since the last revision (%s -> %s): pixel params "
-                "(TILER_JPEG_QUALITY/TILER_PDF_DPI/Chromium/Pillow/PyMuPDF) differ; stored docs "
+                "(TILER_JPEG_QUALITY/TILER_PDF_DPI/Pillow/PyMuPDF) differ; stored docs "
                 "are revised before the service turns ready.",
                 row.render_version,
                 render_version,

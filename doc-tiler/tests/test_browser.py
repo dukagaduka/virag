@@ -6,7 +6,9 @@ Skipped automatically when the pinned Chromium is not installed.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import os
 import sqlite3
 
 import anyio
@@ -47,11 +49,32 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-async def capture_fixture(state, tmp_path, rows: int) -> bytes:
-    """Snapshot a local HTML file to MHTML using the service's own browser pool."""
-    path = tmp_path / f"fixture_{rows}.html"
-    path.write_text(_html(rows))
-    return await state.pool.browser.capture_url(f"file://{path}", None)
+def _mhtml(html: str) -> bytes:
+    """`html` as a one-part MHTML archive, laid out the way Chromium saves a page."""
+    boundary = "----MultipartBoundary--tilerfixture----"
+    body = base64.encodebytes(html.encode()).decode().replace("\n", "\r\n")
+
+    return (
+        "From: <Saved by Blink>\r\n"
+        "Snapshot-Content-Location: http://fixture.test/\r\n"
+        "Subject: fixture\r\n"
+        "MIME-Version: 1.0\r\n"
+        f'Content-Type: multipart/related;\r\n\ttype="text/html";\r\n\tboundary="{boundary}"\r\n'
+        "\r\n\r\n"
+        f"--{boundary}\r\n"
+        "Content-Type: text/html\r\n"
+        "Content-ID: <frame-0@mhtml.blink>\r\n"
+        "Content-Transfer-Encoding: base64\r\n"
+        "Content-Location: http://fixture.test/\r\n"
+        "\r\n"
+        f"{body}"
+        f"--{boundary}--\r\n"
+    ).encode()
+
+
+def mhtml_fixture(rows: int) -> bytes:
+    """The fixture page of `rows` rows as an MHTML archive."""
+    return _mhtml(_html(rows))
 
 
 @pytest.fixture
@@ -61,7 +84,7 @@ def browser_env(tmp_path):
 
 async def test_mhtml_round_trip_identity(browser_env, tmp_path):
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=20)
+        blob = mhtml_fixture(rows=20)
         manifest = await ingest_tiles(client, mhtml_form(blob))
 
         assert manifest["doc_type"] == "MHTML"
@@ -81,7 +104,7 @@ async def test_mhtml_round_trip_identity(browser_env, tmp_path):
 async def test_a_page_printed_again_renders_the_same(browser_env, tmp_path):
     """Same archive, same pinned Chromium → identical hashes."""
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=12)
+        blob = mhtml_fixture(rows=12)
         first = await ingest_tiles(client, mhtml_form(blob))
         assert (await client.delete(f"/doc/{first['doc_id']}")).status_code == 204
         second = await ingest_tiles(client, mhtml_form(blob))
@@ -95,7 +118,7 @@ async def test_a_page_printed_again_renders_the_same(browser_env, tmp_path):
 async def test_an_mhtml_upload_is_stored_as_its_pdf(browser_env, tmp_path):
     """The store keeps the PDF the upload is printed to, under the upload's doc_id."""
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=6)
+        blob = mhtml_fixture(rows=6)
         doc_id = (await client.post("/doc", **mhtml_form(blob))).json()["doc_id"]
 
         assert doc_id == hashlib.sha256(blob).hexdigest()
@@ -122,7 +145,7 @@ async def test_the_mhtml_upload_is_kept_when_told_to(tmp_path):
         TILER_KEEP_MHTML="true",
     )
     async with running_app(env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=6)
+        blob = mhtml_fixture(rows=6)
         doc_id = (await client.post("/doc", **mhtml_form(blob))).json()["doc_id"]
 
         kept = await client.get(f"/doc/{doc_id}", params={"mhtml": "true"})
@@ -140,24 +163,24 @@ async def test_the_mhtml_upload_is_kept_when_told_to(tmp_path):
 async def test_a_stored_page_is_not_printed_again(browser_env, tmp_path):
     """An upload of bytes the store serves is known by their hash, before any print."""
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=6)
+        blob = mhtml_fixture(rows=6)
         first = (await client.post("/doc", **mhtml_form(blob))).json()
-        pages_loaded = state.pool.browser._renders
+        pages_loaded = state.capture.browser._renders
 
         again = (await client.post("/doc", **mhtml_form(blob))).json()
 
         assert again["result"] == "idempotent"
         assert again["doc_id"] == first["doc_id"]
-        assert state.pool.browser._renders == pages_loaded
+        assert state.capture.browser._renders == pages_loaded
 
 
 async def test_tiles_of_a_web_page_need_no_chromium(browser_env, tmp_path):
     """Chromium prints the page at its ingest; its tiles are rendered from the PDF."""
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=12)
+        blob = mhtml_fixture(rows=12)
         manifest = await ingest_tiles(client, mhtml_form(blob))
         await state.tiles.cache.invalidate(lambda key: True)
-        await state.pool.browser.stop()
+        await state.capture.browser.stop()
 
         for tile in manifest["tiles"]:
             got = await client.get(f"/doc/{manifest['doc_id']}/tiles/{tile['tile_num']}")
@@ -168,9 +191,7 @@ async def test_tiles_of_a_web_page_need_no_chromium(browser_env, tmp_path):
 async def test_pictures_that_did_not_load_are_said(browser_env, tmp_path, caplog):
     """Nothing can make sure a page has loaded all it shows; what it has not is logged."""
     async with running_app(browser_env) as (client, state):
-        page = tmp_path / "page.html"
-        page.write_text('<html><body><p>text</p><img src="nowhere.png" width="200" height="100"></body></html>')
-        blob = await state.pool.browser.capture_url(f"file://{page}", None)
+        blob = _mhtml('<html><body><p>text</p><img src="nowhere.png" width="200" height="100"></body></html>')
 
         with caplog.at_level("WARNING", logger="tiler.browser"):
             response = await client.post("/doc", **mhtml_form(blob))
@@ -182,7 +203,7 @@ async def test_pictures_that_did_not_load_are_said(browser_env, tmp_path, caplog
 async def test_a_revision_renders_a_web_page_without_chromium(browser_env, tmp_path):
     """A stored page is its PDF: bringing it to another render_version is the workers' job."""
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=6)
+        blob = mhtml_fixture(rows=6)
         doc_id = (await client.post("/doc", **mhtml_form(blob))).json()["doc_id"]
 
     with sqlite3.connect(browser_env["TILER_DB_PATH"]) as db:  # as if rendered by an older render_version
@@ -195,6 +216,25 @@ async def test_a_revision_renders_a_web_page_without_chromium(browser_env, tmp_p
 
         assert state.revision.status["quarantined"] == 0
         assert (await client.get(f"/doc/{doc_id}/tiles/0")).status_code == 200
+
+
+async def test_a_web_page_of_an_older_volume_is_quarantined(browser_env, tmp_path):
+    """A volume written before web pages were printed holds the archive itself and no PDF:
+    such a page cannot be rendered, and has to be ingested again."""
+    async with running_app(browser_env) as (client, state):
+        doc_id = (await client.post("/doc", **mhtml_form(mhtml_fixture(rows=6)))).json()["doc_id"]
+        os.replace(state.blobs.path(doc_id, state.blobs.PDF), state.blobs.path(doc_id))  # as it was kept then
+
+    with sqlite3.connect(browser_env["TILER_DB_PATH"]) as db:
+        db.execute("UPDATE docs SET render_version = 'old'")
+        db.execute("UPDATE service_meta SET render_version = 'old'")
+
+    async with running_app(base_env(tmp_path)) as (client, state):
+        if state.revision._task is not None:
+            await asyncio.wait_for(asyncio.shield(state.revision._task), 60)
+
+        assert state.revision.status["quarantined"] == 1
+        assert (await client.get(f"/doc/{doc_id}/tiles/0")).status_code == 410
 
 
 async def test_readyz_reports_the_browser(browser_env, tmp_path):
@@ -282,7 +322,7 @@ async def test_a_cancelled_request_releases_its_context(browser_env):
     """A context held by a cancelled request is closed and counted out: a count that
     stays up would keep the next recycle of Chromium waiting for ever."""
     async with running_app(browser_env) as (client, state):
-        browser = state.pool.browser
+        browser = state.capture.browser
 
         await _cancel_while_holding_a_context(browser)
 
@@ -293,7 +333,7 @@ async def test_a_cancelled_request_releases_its_context(browser_env):
 async def test_a_cancelled_request_releases_its_context_of_a_dead_chromium(browser_env):
     """The same when Chromium is gone by then: closing the context must not hang."""
     async with running_app(browser_env) as (client, state):
-        browser = state.pool.browser
+        browser = state.capture.browser
 
         await _cancel_while_holding_a_context(browser, kill_chromium=True)
 

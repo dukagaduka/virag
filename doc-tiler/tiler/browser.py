@@ -1,4 +1,4 @@
-"""Chromium: the browser pool and what it renders — URL captures and MHTML archives.
+"""Chromium: the browser pool, and how a web page is printed to PDF.
 
 Playwright's async API drives Chromium over CDP on the event loop — no extra
 threads. Concurrency is capped by a semaphore; a fresh BrowserContext per request
@@ -6,7 +6,7 @@ gives isolation; the browser process is recycled after `RECYCLE_AFTER` renders.
 
 `BrowserPool` loads a document into a tab — a URL or an MHTML archive, to print the page
 to PDF (`print_url`, `print_mhtml`): a web page becomes a document once, at its ingest —
-and a `Tab` is that loaded document: its print, its height, its capture whole or by rows.
+and a `Tab` is that loaded page: how it is made ready, and its print.
 """
 
 from __future__ import annotations
@@ -128,18 +128,6 @@ class BrowserPool:
     # ------------------------------------------------------------------ #
     # documents
     # ------------------------------------------------------------------ #
-    async def capture_url(self, url: str, proxy: str | None) -> bytes:
-        """Navigate to `url` and snapshot it as MHTML — the archived blob we store.
-
-        The blob, not the live page, is what later renders produce tiles from, so
-        ingest and a tile request share one source of truth.
-        """
-        async with self._context(proxy=proxy) as ctx:
-            tab = await self._load(ctx, url)
-
-            return await tab.mhtml()
-
-
     async def print_url(self, url: str, proxy: str | None) -> bytes:
         """Navigate to `url` and print the page to PDF — the blob we store.
 
@@ -299,7 +287,7 @@ class BrowserPool:
 
 
 class Tab:
-    """A Chromium tab with a document loaded: what a capture reads from."""
+    """A Chromium tab with a page loaded: what is printed."""
 
     DETERMINISM_CSS = """
 *, *::before, *::after {
@@ -359,7 +347,7 @@ html { scroll-behavior: auto !important; }
 
 
     async def settle(self, *, wait_idle: bool = True) -> None:
-        """Settle the page before a capture: await network idle, freeze animations, wait for fonts.
+        """Settle the page before it is used: await network idle, freeze animations, wait for fonts.
 
         Network idle is worth waiting for once, when the page has just been loaded: a
         page that has been idle is not waited for again — the wait returns at once,
@@ -447,59 +435,6 @@ html { scroll-behavior: auto !important; }
 
         except Exception as exc:
             raise self.failure(exc) from exc
-
-
-    async def full_png(self) -> bytes:
-        """Capture the whole loaded page as one PNG."""
-        try:
-            return await self.page.screenshot(
-                full_page=True, type="png", animations="disabled", caret="hide", scale="css"
-            )
-
-        except Exception as exc:
-            raise self.failure(exc) from exc
-
-
-    async def clip(self, offset: int, height: int) -> bytes:
-        """Screenshot rows `[offset, offset + height)` of the page as PNG bytes."""
-        try:
-            # Scroll the region into view first so lazy-loaded content rasterizes.
-            await self.page.evaluate("y => window.scrollTo(0, y)", offset)
-            await self.settle()
-
-            # This is a viewport screenshot (not full_page — that would rasterize the whole
-            # tall page and defeat the clip path), so the clip is viewport-relative. scrollY
-            # can fall short of the requested offset at the bottom of the page, so subtract
-            # where the page actually landed, not where we asked it to go.
-            scroll_y = await self.page.evaluate("() => window.scrollY")
-
-            return await self.page.screenshot(
-                type="png",
-                animations="disabled",
-                caret="hide",
-                scale="css",
-                clip={"x": 0, "y": offset - scroll_y, "width": self.width, "height": height},
-            )
-
-        except Exception as exc:
-            raise self.failure(exc) from exc
-
-
-    async def mhtml(self) -> bytes:
-        """Snapshot the loaded page as an MHTML archive."""
-        try:
-            cdp = await self.page.context.new_cdp_session(self.page)
-            snapshot = await cdp.send("Page.captureSnapshot", {"format": "mhtml"})
-
-        except Exception as exc:
-            raise self.failure(exc) from exc
-
-        data = snapshot.get("data")
-
-        if not data:
-            raise RenderFailure("Page.captureSnapshot returned no data")
-
-        return data.encode("utf-8")
 
 
     @staticmethod

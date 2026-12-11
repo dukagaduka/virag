@@ -31,8 +31,8 @@ def _settings(tmp_path: Path, **overrides) -> tuple[RenderSettings, Path]:
 async def _started(config: tuple[RenderSettings, Path]) -> RenderPool:
     settings, temp_dir = config
     params = RenderParams.from_settings(GeometrySettings(), PixelSettings())
-    pool = RenderPool(settings, params, temp_dir=str(temp_dir))
-    await pool.start(browser=False, per_context_proxy=False)
+    pool = RenderPool(settings, params)
+    await pool.start()
     return pool
 
 

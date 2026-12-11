@@ -16,7 +16,6 @@ from PIL import Image, ImageOps
 
 from tiler.config import JPEG_PROGRESSIVE, JPEG_SUBSAMPLING
 from tiler.render.geometry import resized_height
-from tiler.render.types import EncodedImage
 
 # Memory is bounded per render worker (TILER_RENDER_WORKER_MEMORY), so Pillow's own
 # pixel-count guard would only reject documents the worker can afford.
@@ -107,37 +106,3 @@ def crop_rows(img: Image.Image, y0: int, y1: int, what: str) -> Image.Image:
 
     return img.crop((0, top, img.width, bottom))
 
-
-# --------------------------------------------------------------------------- #
-# Chromium captures (MHTML): encoded in the render workers, captured on the loop.
-# --------------------------------------------------------------------------- #
-def png_page_height(png: bytes, width: int) -> int:
-    """Height a full-page capture has after proportional resize to `width`."""
-    return fit_width(open_image(png), width).height
-
-
-def crop_page_png(png: bytes, rows: list[tuple[int, int]], width: int, quality: int) -> list[EncodedImage]:
-    """Encode several row ranges of one full-page capture (decoded once)."""
-    page = fit_width(open_image(png), width)
-    out = []
-
-    for y0, y1 in rows:
-        tile = crop_rows(page, y0, y1, "tile")
-        out.append(EncodedImage(height=tile.height, jpeg=to_jpeg(tile, quality)))
-
-    return out
-
-
-def encode_strip(png: bytes, width: int, quality: int) -> EncodedImage:
-    """Encode an already-cropped capture (tall-page clip path)."""
-    img = flatten(open_image(png))
-
-    if img.width > width:
-        img = img.crop((0, 0, width, img.height))
-
-    elif img.width < width:  # narrower than the viewport: pad, never rescale
-        padded = Image.new("RGB", (width, img.height), (255, 255, 255))
-        padded.paste(img, (0, 0))
-        img = padded
-
-    return EncodedImage(height=img.height, jpeg=to_jpeg(img, quality))

@@ -262,7 +262,7 @@ own build (pinned Chromium layer, geometry guard) see
 
 ## Upgrading the tiler's renderer
 
-A new Chromium / Pillow / PyMuPDF pin, DPI, JPEG quality or PDF slicing changes the
+A new Pillow / PyMuPDF pin, DPI, JPEG quality or PDF slicing changes the
 tiler's `render_version`. Stop virag, redeploy the tiler, then start virag:
 
 1. The tiler restarts not serving and re-renders its docs. virag cannot start against

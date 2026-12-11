@@ -16,6 +16,7 @@ from tiler.api import revision as revision_api
 from tiler.api import search as search_api
 from tiler.api import tiles as tiles_api
 from tiler.api.deps import require_api_key, require_serving
+from tiler.browser import BrowserPool
 from tiler.capture import UrlCapture
 from tiler.config import ConfigError, Settings, configure_logging
 from tiler.errors import install_error_handlers
@@ -81,13 +82,15 @@ async def lifespan(app: FastAPI):
         # out to the created_at index (see README, "search and the query planner").
         await store.optimize()
 
-        pool = RenderPool(
+        params = RenderParams.from_settings(settings.geometry_settings, settings.pixel_settings)
+        pool = RenderPool(settings.render_settings, params)
+        renderer = Renderer(pool)
+        browser = BrowserPool(
             settings.render_settings,
-            RenderParams.from_settings(settings.geometry_settings, settings.pixel_settings),
+            viewport=(params.tile_width, params.tiling.height),
             temp_dir=settings.store_settings.temp_dir,
         )
-        renderer = Renderer(pool)
-        capture = UrlCapture(settings.capture_settings, pool)
+        capture = UrlCapture(settings.capture_settings, browser)
 
         tiles = Tiles(store, blobs, renderer, settings.render_settings)
         ingester = Ingester(
@@ -102,11 +105,10 @@ async def lifespan(app: FastAPI):
         )
         revision = Revision(store, blobs, renderer, tiles, settings.revision_settings, render_version=render_version)
 
-        # The SSRF guard proxy first: Chromium starts knowing whether it goes through one.
-        await capture.start()
+        await capture.start(browser=settings.render_settings.browser_enabled)
         stack.push_async_callback(capture.stop)
 
-        await pool.start(browser=settings.render_settings.browser_enabled, per_context_proxy=capture.proxied)
+        await pool.start()
         stack.push_async_callback(pool.stop)
 
         metrics.DOCS.set(await store.count_docs())

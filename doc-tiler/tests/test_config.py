@@ -12,7 +12,6 @@ def test_every_section_reads_its_variables(monkeypatch):
         "TILER_TILE_WIDTH": "900",
         "TILER_PDF_SLICE_ENABLE": "true",          # an aliased name
         "TILER_JPEG_QUALITY": "70",
-        "TILER_CHROMIUM_REVISION": "chromium-1",   # an aliased name
         "TILER_N_RENDER_WORKERS": "6",
         "TILER_RENDER_TIMEOUT_SEC": "30",
         "TILER_DB_PATH": "/x/meta.sqlite",
@@ -31,7 +30,7 @@ def test_every_section_reads_its_variables(monkeypatch):
     s = Settings.from_env()
 
     assert (s.geometry_settings.tile_width, s.geometry_settings.pdf_slice, s.geometry_settings.tile_overlap) == (900, True, 0)
-    assert (s.pixel_settings.jpeg_quality, s.pixel_settings.chromium_revision) == (70, "chromium-1")
+    assert s.pixel_settings.jpeg_quality == 70
     assert (s.render_settings.render_workers, s.render_settings.bulk_render_workers) == (6, 3)
     assert s.render_settings.render_timeout_sec == 30
     assert (s.store_settings.db_path, s.store_settings.temp_dir, s.store_settings.max_doc_bytes) == ("/x/meta.sqlite", "/x/tmp", 1000)
@@ -47,7 +46,6 @@ def test_every_section_reads_its_variables(monkeypatch):
         ("TILER_TILE_WIDTH", "wide"),              # not a number
         ("TILER_PDF_SLICE_ENABLE", "maybe"),       # an aliased name
         ("TILER_TILE_OVERLAP", "2000"),            # against another variable of its section
-        ("TILER_SAFE_FULLPAGE_PX", "10"),          # against a variable of another section
         ("TILER_REVISION_CONCURRENCY", "0"),
         ("TILER_MAX_DOC_BYTES", "-1"),
     ],

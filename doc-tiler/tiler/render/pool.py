@@ -1,8 +1,8 @@
-"""RenderPool: where rendering runs — the process pool of render workers and Chromium.
+"""RenderPool: where rendering runs — the process pool of render workers.
 
-It only executes: a document (`documents.py`) hands it a task for the workers or takes
-a Chromium slot, and the pool bounds the work (bulk slots, worker memory, task time)
-and keeps itself alive. It knows nothing about document types.
+It only executes: a document (`documents.py`) hands it a task for the workers, and the
+pool bounds the work (bulk slots, worker memory, task time) and keeps itself alive. It
+knows nothing about document types.
 
 The process pool is pebble's: a task that hangs or kills its worker costs that one
 worker, which the pool replaces; the other tasks never notice. pebble gives the whole
@@ -14,21 +14,18 @@ costs a restart.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import multiprocessing
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import AbstractAsyncContextManager, nullcontext
-from typing import Any, AsyncIterator, Callable
+from contextlib import nullcontext
+from typing import Any, Callable
 
 import pebble
 
 from tiler import metrics
 from tiler.config import RenderSettings
 from tiler.errors import ApiError, bad_gateway, gateway_timeout, unprocessable
-from tiler.store.cache import AsyncLRU
 from tiler.render import pixels
-from tiler.render.browser import BrowserPool, BrowserUnavailable, RenderFailure, RenderTimeout
 from tiler.render.params import RenderParams
 from tiler.render.worker import Worker
 
@@ -36,41 +33,30 @@ log = logging.getLogger("tiler.render.pool")
 
 
 class RenderPool:
-    """Owns the render process pool and the Chromium pool."""
+    """Owns the render process pool."""
 
 
-    def __init__(self, settings: RenderSettings, params: RenderParams, *, temp_dir: str):
+    def __init__(self, settings: RenderSettings, params: RenderParams):
         self.settings = settings
         self.params   = params
-        self.browser  = BrowserPool(
-            settings, viewport=(params.tile_width, params.tiling.height), temp_dir=temp_dir
-        )
-        # Full-page MHTML captures, per document: one render serves all of a doc's tiles.
-        self.page_cache = AsyncLRU(max(2, settings.render_cache_size // 8), "page")
         self.worker_restarts = 0
         self._pool: pebble.ProcessPool | None = None
         self._rebuild_lock = asyncio.Lock()
         # Bulk work (ingest) holds at most the bulk slots, so a tile request from an
-        # interactive caller always finds a free worker / browser.
+        # interactive caller always finds a free worker.
         self._bulk_cpu = asyncio.Semaphore(settings.bulk_render_workers)
-        self._bulk_browser = asyncio.Semaphore(settings.bulk_browsers)
 
 
     # ------------------------------------------------------------------ #
     # lifecycle
     # ------------------------------------------------------------------ #
-    async def start(self, *, browser: bool, per_context_proxy: bool) -> None:
-        """Start the process pool and, when enabled, Chromium."""
+    async def start(self) -> None:
+        """Start the process pool."""
         self._pool = self._new_pool()
-
-        if browser:
-            await self.browser.start(per_context_proxy=per_context_proxy)
 
 
     async def stop(self) -> None:
-        """Tear down Chromium and the process pool."""
-        await self.browser.stop()
-
+        """Tear down the process pool."""
         if self._pool is not None:
             pool, self._pool = self._pool, None
             await self._close(pool)
@@ -122,38 +108,6 @@ class RenderPool:
 
             finally:
                 metrics.INFLIGHT.labels(layer="cpu").dec()
-
-
-    async def browser_call(self, fn: Callable[..., Any], *args: Any, bulk: bool = False) -> Any:
-        """Run one Chromium operation (e.g. a URL capture) under the browser limits."""
-        async with self.browser_slot(bulk), self.browser_errors():
-            return await fn(*args)
-
-
-    def browser_slot(self, bulk: bool) -> AbstractAsyncContextManager:
-        """What bulk work holds while it uses Chromium (interactive work holds nothing)."""
-        return self._bulk_browser if bulk else nullcontext()
-
-
-    @contextlib.asynccontextmanager
-    async def browser_errors(self) -> AsyncIterator[None]:
-        """Map Chromium failures to API errors, counting the render as in flight."""
-        metrics.INFLIGHT.labels(layer="browser").inc()
-
-        try:
-            yield
-
-        except BrowserUnavailable as exc:
-            raise bad_gateway(f"Chromium is unavailable: {exc}", "BROWSER_UNAVAILABLE") from exc
-
-        except RenderTimeout as exc:
-            raise gateway_timeout(f"render timed out: {exc}", "RENDER_TIMEOUT") from exc
-
-        except RenderFailure as exc:
-            raise bad_gateway(f"render failed: {exc}") from exc
-
-        finally:
-            metrics.INFLIGHT.labels(layer="browser").dec()
 
 
     # ------------------------------------------------------------------ #

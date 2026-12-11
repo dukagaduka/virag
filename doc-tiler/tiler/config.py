@@ -129,16 +129,6 @@ class PixelSettings(_Section):
     jpeg_quality: int = Field(85, ge=1, le=100)
     pdf_dpi: int = Field(200, gt=0)
 
-    # Overrides the Chromium build stamp folded into render_version (normally the
-    # pinned Playwright bundle's revision).
-    chromium_revision_override: str = Field("", validation_alias="TILER_CHROMIUM_REVISION", repr=False)
-
-
-    @property
-    def chromium_revision(self) -> str:
-        """Resolved Chromium build id (env override or pinned bundle)."""
-        return self.chromium_revision_override or self._chromium_build_id()
-
 
     @property
     def tier(self) -> dict[str, object]:
@@ -151,39 +141,9 @@ class PixelSettings(_Section):
             "pdf_dpi": self.pdf_dpi,
             "pdf_max_supersample": MAX_SUPERSAMPLE,
             "resize_filter": RESIZE_FILTER,
-            "chromium": self.chromium_revision,
             "pillow": self._lib_version("pillow"),
             "pymupdf": self._lib_version("pymupdf"),
         }
-
-
-    @staticmethod
-    def _chromium_build_id() -> str:
-        """Chromium build stamp folded into `render_version`, resolved without launching.
-
-        Reads Playwright's bundled `browsers.json` (the pinned revision), so the value is
-        available even when the browser cannot be launched (tests, PDF-only deployments).
-        """
-        try:
-            import playwright  # noqa: PLC0415 - optional at import time
-
-            root = Path(playwright.__file__).parent
-
-            for candidate in (
-                root / "driver" / "package" / "browsers.json",
-                root / "driver" / "browsers.json",
-            ):
-                if candidate.exists():
-                    data = orjson.loads(candidate.read_bytes())
-
-                    for browser in data.get("browsers", []):
-                        if browser.get("name") == "chromium":
-                            return f"chromium-{browser.get('revision')}"
-
-            return f"playwright-{version('playwright')}"
-
-        except Exception:  # pragma: no cover - playwright missing entirely
-            return "chromium-unknown"
 
 
     @staticmethod
@@ -203,7 +163,6 @@ class RenderSettings(_Section):
     n_browsers: int = Field(0, ge=0)            # 0 => min(cpu, 4)
     # Slots bulk work (ingest) may hold, so an interactive tile request always finds a free one.
     n_bulk_render_workers: int = Field(0, ge=0)  # 0 => render_workers // 2 (at least 1)
-    n_bulk_browsers: int = Field(0, ge=0)        # 0 => browsers // 2 (at least 1)
 
     # Address space one render worker may take (bytes): a document that needs more fails
     # with 422 RENDER_TOO_LARGE instead of the kernel's OOM killer; 0 = no limit.
@@ -218,7 +177,6 @@ class RenderSettings(_Section):
     recycle_after: int = 500                    # renders after which Chromium is restarted
     nav_timeout_ms: int = 30000
     wait_network_idle: bool = True
-    safe_fullpage_px: int = 30000               # a page taller than this is captured tile by tile
     # Before a web page is printed it is walked top to bottom, a screen at a time, so
     # that what loads on scroll is there: how far down (a feed that grows as it is
     # scrolled has no bottom), and what each screen is given to ask for what it shows.
@@ -248,12 +206,6 @@ class RenderSettings(_Section):
     def bulk_render_workers(self) -> int:
         """Render-pool slots bulk work may hold at once; defaults to half the pool."""
         return self.n_bulk_render_workers or max(1, self.render_workers // 2)
-
-
-    @property
-    def bulk_browsers(self) -> int:
-        """Chromium renders bulk work may hold at once; defaults to half the pool."""
-        return self.n_bulk_browsers or max(1, self.browsers // 2)
 
 
     @staticmethod
@@ -320,14 +272,6 @@ class Settings(_Section):
     capture_settings: CaptureSettings = Field(default_factory=CaptureSettings)
     revision_settings: RevisionSettings = Field(default_factory=RevisionSettings)
     api_settings: ApiSettings = Field(default_factory=ApiSettings)
-
-    @model_validator(mode="after")
-    def _fullpage_holds_a_tile(self) -> Settings:
-        if self.render_settings.safe_fullpage_px < self.geometry_settings.tile_height:
-            raise ValueError("TILER_SAFE_FULLPAGE_PX must be >= TILER_TILE_HEIGHT")
-
-        return self
-
 
     @classmethod
     def from_env(cls) -> Settings:

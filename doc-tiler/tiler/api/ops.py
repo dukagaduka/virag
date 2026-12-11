@@ -69,7 +69,7 @@ async def readyz(request: Request) -> Response:
     if not pool_ok:
         ok = False
 
-    browser = state.pool.browser
+    browser = state.capture.browser
 
     if state.settings.render_settings.browser_enabled:
         checks["browser"] = "ok" if browser.available else f"unavailable: {browser.start_error}"
@@ -131,13 +131,12 @@ async def info(request: Request) -> dict[str, Any]:
         "pools": {
             "browsers": render.browsers,
             "render_workers": render.render_workers,
-            "bulk_browsers": render.bulk_browsers,
             "bulk_render_workers": render.bulk_render_workers,
-            "browser_available": state.pool.browser.available,
+            "browser_available": state.capture.browser.available,
             "render_worker_memory": render.render_worker_memory,
             "render_timeout_sec": render.render_timeout_sec,
             "render_worker_restarts": state.pool.worker_restarts,
         },
-        "cache": {"tile": state.tiles.cache.stats(), "page": state.pool.page_cache.stats()},
+        "cache": {"tile": state.tiles.cache.stats()},
         "docs": await state.store.count_docs(),
     }

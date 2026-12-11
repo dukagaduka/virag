@@ -73,10 +73,13 @@ changed:
 
 ### Upgrading Chromium, fonts or the base
 
-Every pinned layer above affects rendered pixels — the Chromium revision through
-`render_version`, the fonts and libraries silently. Upgrading is a deliberate act:
+The pinned layers affect rendered pixels — Pillow and PyMuPDF through `render_version`,
+the fonts and system libraries silently. Chromium draws no tile: it prints a web page
+once, when the page is ingested, so another Chromium changes how the pages ingested
+from then on are printed and calls for no revision. Upgrading what does affect the
+tiles is a deliberate act:
 
-1. Bump the `playwright` pin in `pyproject.toml` and/or the `BASE_IMAGE` digest.
+1. Bump the `pillow` / `pymupdf` pins in `pyproject.toml` and/or the `BASE_IMAGE` digest.
 2. Rebuild and redeploy (restart the container on the same volume).
 3. The tiler finds docs rendered by the previous `render_version` and comes up **not
    serving**: data routes answer `503 NOT_READY`, `/healthz` stays `200`. It copies the DB

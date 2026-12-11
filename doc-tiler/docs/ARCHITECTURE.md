@@ -447,8 +447,8 @@ same URL. It is not a secret. See [SECURITY.md](SECURITY.md).
 - **Geometry tier** = `{TILER_TILE_WIDTH, TILER_TILE_HEIGHT, TILER_TILE_OVERLAP,
   TILER_MIN_TILE_HEIGHT}` — enforced hard at startup.
 - **Pixel tier** = `{TILER_JPEG_QUALITY, JPEG_SUBSAMPLING (4:2:0), JPEG_PROGRESSIVE
-  (off), TILER_PDF_DPI, resize_filter=LANCZOS, TILER_CHROMIUM_REVISION,
-  pillow_version, pymupdf_version}` (+ the PDF slicing sizes when slicing is on) —
+  (off), TILER_PDF_DPI, resize_filter=LANCZOS, pillow_version, pymupdf_version}`
+  (+ the PDF slicing sizes when slicing is on) —
   folded into `render_version`.
 
 `render_version` is a stable short hash of both tiers (orjson with sorted keys,
@@ -457,10 +457,9 @@ replaced — a test pins that), stamped on each doc and on `service_meta`. It is
 fundamental as geometry: **the tiler never serves a doc rendered by another
 `render_version`**. Unlike geometry, a change is not fatal — the docs keep their blobs,
 so the service starts *not serving* and re-renders them first (§9 "Revision"). Library versions are in the pixel tier because a Pillow
-upgrade changes JPEG bytes exactly like a quality change does.
-`TILER_CHROMIUM_REVISION` defaults to the revision Playwright has pinned (read from its
-`browsers.json` without launching a browser), so the value is stable even in a PDF-only
-deployment.
+upgrade changes JPEG bytes exactly like a quality change does. Chromium is not in it:
+it prints a web page once, at the ingest, and draws no tile — another Chromium changes
+how the pages ingested from then on are printed, and nothing of what is stored.
 
 `image_hash` (stored at ingest or revision) is the anchor: a tile request (`verify=true`, the default)
 recomputes and compares. Since every served doc was rendered by the current
@@ -472,7 +471,7 @@ recomputes and compares. Since every served doc was rendered by the current
 
 ## 8. Printing web pages (Chromium)
 
-Pin the Chromium build (`TILER_CHROMIUM_REVISION`, baked in; no auto-update). Launched
+The Chromium build is the one Playwright pins (baked in; no auto-update). Launched
 headless via Playwright (`headless=True` runs the lightweight `chromium-headless-shell`;
 the full browser is not shipped). Install deterministic fonts (`fonts-noto`,
 `fonts-noto-cjk`, `fonts-noto-color-emoji`, `fonts-liberation`) — from a dated Debian
@@ -593,9 +592,9 @@ touches any downstream (Qdrant).
 
 ### Bulk slots (ingest vs a tile request)
 
-The render pool and the browser pool are FIFO and shared. Background work (an ingest,
-URL capture, a stored doc's stream `GET /doc/{id}/tiles`) holds at most `TILER_N_BULK_RENDER_WORKERS` pool tasks and
-`TILER_N_BULK_BROWSERS` Chromium renders at once (default: half of each pool), so a
+The render pool is FIFO and shared. Background work (an ingest, a stored doc's stream
+`GET /doc/{id}/tiles`) holds at most `TILER_N_BULK_RENDER_WORKERS` pool tasks at once
+(default: half of the pool), so a
 900-page PDF fanning out over the pool never queues an interactive tile request behind all
 its chunks. Bulk slots are granted in task-creation order, so the in-order consumer of a
 sliced PDF stream never waits on a group that is itself waiting for a slot.
@@ -611,7 +610,8 @@ tiler/
   ingest.py          # Ingester: a document's way into the store (spool, render, one commit) and out of it
   events.py          # what a tile stream consists of: Begin, Tile, Committed (Error on the wire); an event's NDJSON line
   tiles.py           # Tiles: a stored doc's tiles by its id, rendered from its blob (one tile, or its event stream); the tile cache
-  capture.py         # web pages into documents: SSRF policy + guard proxy; a URL or an MHTML upload printed to PDF
+  capture.py         # web pages into documents: SSRF policy + guard proxy + Chromium; a URL or an MHTML upload printed to PDF
+  browser.py         # Chromium: BrowserPool loads a page, Tab makes it ready and prints it
   metadata.py        # the declared metadata schema: MetadataSchema (load, validation, CREATE INDEX statements) and its Fields (expr, coerce)
   revision.py        # serving gate + the job that brings stored docs to the current render_version
   config.py          # the TILER_* variables in sections (geometry, pixel, render, store, capture, revision, api) + render_version
@@ -621,12 +621,12 @@ tiler/
   request_id.py      # RequestId: the request's id (X-Request-ID, virag sends its own) in every log line and on every answer; the access line
   api/  deps.py  ingest.py  tiles.py  docs.py  metadata.py  search.py  revision.py  ops.py
   render/ renderer.py   # Renderer: the one way from a document's file to its tiles; records the renders
-          documents.py  # what gets rendered: WorkerDocument (PDF, images), MhtmlDocument (Chromium)
+          documents.py  # what gets rendered: WorkerDocument (PDF, images)
           readers.py    # DocumentReader: PdfReader, ImageReader — a format read as one image, inside a worker
-          pool.py       # RenderPool: pebble process pool (memory cap, timeout), Chromium, bulk slots
+          pool.py       # RenderPool: pebble process pool (memory cap, timeout), bulk slots
           worker.py     # Worker: what runs in a worker process — its tasks (cut a document, render its tiles) and the reader it keeps open
           params.py     # RenderParams: the geometry and pixel settings as the render layer (and every worker) takes them
-          browser.py  pixels.py  geometry.py  types.py  # Chromium (BrowserPool loads a page, Tab prints it); pixel primitives; Tile/Tiling; result dataclasses
+          pixels.py  geometry.py  types.py  # pixel primitives; Tile/Tiling; result dataclasses
   store/  blobs.py  meta.py  cache.py
   ssrf.py  ssrf_proxy.py  hashing.py               # SsrfPolicy (what a URL ingest may reach) + the proxy that pins Chromium to it + sha256
 ```

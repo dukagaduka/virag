@@ -7,8 +7,8 @@ image crops its decoded pixels.
 
 Readers live inside the render workers: a worker creates one from the document's type
 and path, keeps it open between the tasks of one document, and nothing of it ever
-crosses a process boundary. MHTML has no reader — Chromium runs on the event loop
-(`documents.MhtmlDocument`).
+crosses a process boundary. A web page has no reader: it is printed to PDF when it is
+ingested (`tiler/browser.py`) and read as one.
 """
 
 from __future__ import annotations

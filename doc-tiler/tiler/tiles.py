@@ -98,10 +98,9 @@ class Tiles:
 
 
     async def forget(self, doc_id: str) -> None:
-        """Drop what is cached of a document — its tiles and its page capture: the
-        document was rendered anew, or is gone."""
+        """Drop what is cached of a document — its tiles: the document was rendered
+        anew, or is gone."""
         await self.cache.invalidate(lambda k: isinstance(k, tuple) and k[0] == doc_id)
-        await self.renderer.forget(self.blobs.path(doc_id))
 
 
     # ------------------------------------------------------------------ #

@@ -67,10 +67,3 @@ class Renderer:
 
         metrics.RENDERS.labels(doc_type=doc_type, path=purpose).inc()
         metrics.TILES.labels(doc_type=doc_type, path=purpose).inc(doc.rendered)
-
-
-    async def forget(self, path: str | Path) -> None:
-        """Drop the page capture cached for the document in the file at `path`."""
-        key = str(path)
-
-        await self.pool.page_cache.invalidate(lambda k: k == key)

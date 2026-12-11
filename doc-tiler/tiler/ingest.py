@@ -289,11 +289,10 @@ class Ingester:
 
 
     async def _drop_upload(self, upload: Incoming) -> None:
-        """Remove a spooled upload (a no-op once committed) and the page capture cached
-        under its path — even when the ingest is being cancelled."""
+        """Remove a spooled upload (a no-op once committed) — even when the ingest is
+        being cancelled."""
         with anyio.CancelScope(shield=True):
             await self.blobs.discard(upload)
-            await self.renderer.forget(upload.path)
 
 
     @staticmethod
