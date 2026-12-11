@@ -1,11 +1,13 @@
-"""MHTML rendering: round-trip identity and re-render determinism.
+"""Web pages: printed to PDF at their ingest, rendered from the PDF ever after.
 
 Skipped automatically when the pinned Chromium is not installed.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import sqlite3
 
 import anyio
 import pytest
@@ -76,7 +78,7 @@ async def test_mhtml_round_trip_identity(browser_env, tmp_path):
             assert hashlib.sha256(got.content).hexdigest() == tile["image_hash"]
 
 
-async def test_mhtml_render_is_deterministic(browser_env, tmp_path):
+async def test_a_page_printed_again_renders_the_same(browser_env, tmp_path):
     """Same archive, same pinned Chromium → identical hashes."""
     async with running_app(browser_env) as (client, state):
         blob = await capture_fixture(state, tmp_path, rows=12)
@@ -90,43 +92,109 @@ async def test_mhtml_render_is_deterministic(browser_env, tmp_path):
         assert first["height"] == second["height"]
 
 
-async def test_sequential_strips_reuse_one_full_page_render(browser_env, tmp_path):
-    """The page cache means N strips cost one browser render."""
+async def test_an_mhtml_upload_is_stored_as_its_pdf(browser_env, tmp_path):
+    """The store keeps the PDF the upload is printed to, under the upload's doc_id."""
     async with running_app(browser_env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=20)
-        manifest = await ingest_tiles(client, mhtml_form(blob))
-        await state.tiles.cache.invalidate(lambda key: True)
-        await state.pool.page_cache.invalidate(lambda key: True)
+        blob = await capture_fixture(state, tmp_path, rows=6)
+        doc_id = (await client.post("/doc", **mhtml_form(blob))).json()["doc_id"]
 
-        misses_before = state.pool.page_cache.misses
-        for tile in manifest["tiles"]:
-            await client.get(
-                f"/doc/{manifest['doc_id']}/tiles/{tile['tile_num']}"
-            )
-        assert state.pool.page_cache.misses == misses_before + 1
-        assert state.pool.page_cache.hits >= manifest["tile_count"] - 1
+        assert doc_id == hashlib.sha256(blob).hexdigest()
+        assert state.blobs.exists(doc_id, state.blobs.PDF)
+        assert not state.blobs.exists(doc_id) and not state.blobs.exists(doc_id, state.blobs.MHTML)
+
+        stored = await client.get(f"/doc/{doc_id}")
+        assert stored.headers["content-type"].startswith("application/pdf")
+        assert stored.content.startswith(b"%PDF-")
+
+        kept = await client.get(f"/doc/{doc_id}", params={"mhtml": "true"})
+        assert kept.status_code == 404
+        assert kept.json()["error"]["code"] == "MHTML_NOT_KEPT"
+
+        assert (await client.delete(f"/doc/{doc_id}")).status_code == 204
+        assert not state.blobs.exists(doc_id, state.blobs.PDF)
 
 
-async def test_tall_page_uses_the_clip_path(tmp_path):
-    """Force SAFE_FULLPAGE_PX below the fixture height so strips are clip-captured."""
+async def test_the_mhtml_upload_is_kept_when_told_to(tmp_path):
     env = base_env(
         tmp_path,
         TILER_BROWSER_ENABLED="true",
         TILER_URL_FETCH_ENABLED="false",
-        TILER_SAFE_FULLPAGE_PX="1024",
+        TILER_KEEP_MHTML="true",
     )
     async with running_app(env) as (client, state):
-        blob = await capture_fixture(state, tmp_path, rows=14)
+        blob = await capture_fixture(state, tmp_path, rows=6)
+        doc_id = (await client.post("/doc", **mhtml_form(blob))).json()["doc_id"]
+
+        kept = await client.get(f"/doc/{doc_id}", params={"mhtml": "true"})
+        assert kept.status_code == 200
+        assert kept.headers["content-type"].startswith("multipart/related")
+        assert kept.content == blob
+
+        assert (await client.get(f"/doc/{doc_id}")).content.startswith(b"%PDF-")  # the PDF by default
+
+        assert (await client.delete(f"/doc/{doc_id}")).status_code == 204
+        assert not state.blobs.exists(doc_id, state.blobs.PDF)
+        assert not state.blobs.exists(doc_id, state.blobs.MHTML)
+
+
+async def test_a_stored_page_is_not_printed_again(browser_env, tmp_path):
+    """An upload of bytes the store serves is known by their hash, before any print."""
+    async with running_app(browser_env) as (client, state):
+        blob = await capture_fixture(state, tmp_path, rows=6)
+        first = (await client.post("/doc", **mhtml_form(blob))).json()
+        pages_loaded = state.pool.browser._renders
+
+        again = (await client.post("/doc", **mhtml_form(blob))).json()
+
+        assert again["result"] == "idempotent"
+        assert again["doc_id"] == first["doc_id"]
+        assert state.pool.browser._renders == pages_loaded
+
+
+async def test_tiles_of_a_web_page_need_no_chromium(browser_env, tmp_path):
+    """Chromium prints the page at its ingest; its tiles are rendered from the PDF."""
+    async with running_app(browser_env) as (client, state):
+        blob = await capture_fixture(state, tmp_path, rows=12)
         manifest = await ingest_tiles(client, mhtml_form(blob))
-        assert manifest["height"] > 1024
-        assert manifest["tile_count"] >= 2
+        await state.tiles.cache.invalidate(lambda key: True)
+        await state.pool.browser.stop()
 
         for tile in manifest["tiles"]:
-            got = await client.get(
-                f"/doc/{manifest['doc_id']}/tiles/{tile['tile_num']}"
-            )
+            got = await client.get(f"/doc/{manifest['doc_id']}/tiles/{tile['tile_num']}")
             assert got.status_code == 200, got.text
             assert hashlib.sha256(got.content).hexdigest() == tile["image_hash"]
+
+
+async def test_pictures_that_did_not_load_are_said(browser_env, tmp_path, caplog):
+    """Nothing can make sure a page has loaded all it shows; what it has not is logged."""
+    async with running_app(browser_env) as (client, state):
+        page = tmp_path / "page.html"
+        page.write_text('<html><body><p>text</p><img src="nowhere.png" width="200" height="100"></body></html>')
+        blob = await state.pool.browser.capture_url(f"file://{page}", None)
+
+        with caplog.at_level("WARNING", logger="tiler.browser"):
+            response = await client.post("/doc", **mhtml_form(blob))
+
+        assert response.status_code == 200, response.text
+        assert any("1 of its 1 pictures not loaded" in record.message for record in caplog.records)
+
+
+async def test_a_revision_renders_a_web_page_without_chromium(browser_env, tmp_path):
+    """A stored page is its PDF: bringing it to another render_version is the workers' job."""
+    async with running_app(browser_env) as (client, state):
+        blob = await capture_fixture(state, tmp_path, rows=6)
+        doc_id = (await client.post("/doc", **mhtml_form(blob))).json()["doc_id"]
+
+    with sqlite3.connect(browser_env["TILER_DB_PATH"]) as db:  # as if rendered by an older render_version
+        db.execute("UPDATE docs SET render_version = 'old'")
+        db.execute("UPDATE service_meta SET render_version = 'old'")
+
+    async with running_app(base_env(tmp_path)) as (client, state):  # Chromium is off
+        if state.revision._task is not None:
+            await asyncio.wait_for(asyncio.shield(state.revision._task), 60)
+
+        assert state.revision.status["quarantined"] == 0
+        assert (await client.get(f"/doc/{doc_id}/tiles/0")).status_code == 200
 
 
 async def test_readyz_reports_the_browser(browser_env, tmp_path):
@@ -170,7 +238,7 @@ async def test_url_ingest_end_to_end(tmp_path):
             manifest = await ingest_tiles(
                 client, {"data": {"doc_type": "URL", "url": f"http://127.0.0.1:{port}/page"}}
             )
-            assert manifest["doc_type"] == "MHTML"  # URL is stored as MHTML
+            assert manifest["doc_type"] == "PDF"  # the page of a URL is stored as its PDF
             assert manifest["source_url"] == f"http://127.0.0.1:{port}/page"
             assert manifest["tile_count"] >= 1
 
@@ -183,7 +251,7 @@ async def test_url_ingest_end_to_end(tmp_path):
             )
 
             original = await client.get(f"/doc/{manifest['doc_id']}")
-            assert original.headers["content-type"].startswith("multipart/related")
+            assert original.headers["content-type"].startswith("application/pdf")
     finally:
         server.close()
 

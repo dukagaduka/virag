@@ -199,6 +199,9 @@ async def test_original_download_and_range(client, sample_pdf):
     assert tail.status_code == 206
     assert tail.content == sample_pdf[-16:]
 
+    as_mhtml = await client.get(f"/doc/{doc_id}", params={"mhtml": "true"})  # an MHTML upload's parameter
+    assert as_mhtml.status_code == 200 and as_mhtml.content == sample_pdf
+
     bad = await client.get(f"/doc/{doc_id}", headers={"Range": f"bytes={len(sample_pdf)}-"})
     assert bad.status_code == 416
 

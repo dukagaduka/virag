@@ -1,4 +1,4 @@
-"""Download and delete a stored document's original blob (with HTTP Range support)."""
+"""Download and delete a stored document's blob (with HTTP Range support)."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ import re
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import StreamingResponse
 
-from tiler.errors import ApiError
-from tiler.media import extension_for
+from tiler.errors import ApiError, not_found
+from tiler.media import MIME_BY_TYPE, extension_for
+from tiler.models import DocType
 from tiler.api.deps import ERROR_RESPONSES
 
 router = APIRouter()
@@ -19,19 +20,35 @@ _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 @router.get(
     "/doc/{doc_id}",
     responses={200: {"content": {"application/octet-stream": {}}}, **ERROR_RESPONSES},
-    summary="Download the original stored blob.",
+    summary="Download the stored blob.",
     operation_id="downloadOriginal",
 )
-async def download_original(request: Request, doc_id: str) -> Response:
-    """Stream the original stored blob, honouring a single Range header."""
+async def download_original(request: Request, doc_id: str, mhtml: bool = False) -> Response:
+    """Stream the stored blob, honouring a single Range header: the document as it was
+    uploaded — or, of a URL or an MHTML upload, the PDF its page was printed to. With
+    `mhtml`, the MHTML upload itself, when the store kept it; the parameter means nothing
+    for a document of another type."""
     state = request.app.state
 
     # Its blob is not in the store before the ingest commits.
     row = await state.store.require_doc(doc_id, complete=True)
-    state.blobs.require(doc_id)
 
-    size = await state.blobs.size(doc_id)
-    filename = f"{doc_id}{extension_for(row.mime_type)}"
+    if mhtml and row.doc_type == DocType.MHTML:
+        suffix, mime = state.blobs.MHTML, MIME_BY_TYPE[DocType.MHTML]
+
+        if not state.blobs.exists(doc_id, suffix):
+            raise not_found(
+                f"the MHTML of {doc_id!r} was not kept: TILER_KEEP_MHTML was off when it was ingested",
+                "MHTML_NOT_KEPT",
+                doc_id=doc_id,
+            )
+
+    else:
+        suffix, mime = state.blobs.source(row.doc_type)[1], row.mime_type
+        state.blobs.require(doc_id, suffix)
+
+    size = await state.blobs.size(doc_id, suffix)
+    filename = f"{doc_id}{extension_for(mime)}"
     headers = {
         "Content-Disposition": f'attachment; filename="{filename}"',
         "Accept-Ranges": "bytes",
@@ -51,16 +68,16 @@ async def download_original(request: Request, doc_id: str) -> Response:
             }
 
             return StreamingResponse(
-                state.blobs.stream(doc_id, start, end),
+                state.blobs.stream(doc_id, start, end, suffix),
                 status_code=206,
-                media_type=row.mime_type,
+                media_type=mime,
                 headers=headers,
             )
 
     headers["Content-Length"] = str(size)
 
     return StreamingResponse(
-        state.blobs.stream(doc_id, 0, size - 1), media_type=row.mime_type, headers=headers
+        state.blobs.stream(doc_id, 0, size - 1, suffix), media_type=mime, headers=headers
     )
 
 

@@ -10,7 +10,9 @@ from pydantic import BaseModel, Field
 
 
 class DocType(StrEnum):
-    """Declared document type. A stored doc is never URL: a URL ingest is stored as MHTML."""
+    """Declared document type. A stored doc is never URL: the page of a URL is printed
+    to PDF and stored as that. An MHTML upload keeps its type; its tiles are rendered
+    from the PDF it is printed to at its ingest."""
 
     PDF = "PDF"
     URL = "URL"

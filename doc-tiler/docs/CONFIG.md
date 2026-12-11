@@ -51,7 +51,9 @@ stored docs are re-rendered by a revision before the service serves again (see
 | `TILER_SAFE_FULLPAGE_PX` | `30000` | Above this page height, capture strip-by-strip via clip. |
 | `TILER_NAV_TIMEOUT_MS` | `30000` | Chromium nav/render timeout. |
 | `TILER_WAIT_NETWORK_IDLE` | `true` | Wait for network-idle before capture. |
-| `TILER_BROWSER_ENABLED` | `true` | Launch the Chromium pool. `false` disables URL/MHTML rendering (PDF/IMG-only or test runs). |
+| `TILER_SCROLL_LIMIT_PX` | `60000` | Before a web page is printed it is walked top to bottom, a screen at a time, so that what loads on scroll is there. This is how far down the walk goes: a feed that grows as it is scrolled has no bottom. The page is printed whole whatever its height; what would load on scroll below the limit stays unloaded. |
+| `TILER_SCROLL_PAUSE_MS` | `300` | What each screen of that walk is given to ask for what it shows; the pictures asked for are then waited for until they have loaded (`TILER_NAV_TIMEOUT_MS` at most). A page whose loader waits longer than this after a scroll before it asks is printed without those pictures — the tiler logs a WARNING with how many did not load; raise it for such pages, at the price of this much per screen. |
+| `TILER_BROWSER_ENABLED` | `true` | Launch the Chromium pool. `false` disables the ingest of URLs and MHTML uploads (PDF/IMG-only or test runs); the tiles of stored web pages are served all the same. |
 
 ## Concurrency & caching
 
@@ -97,6 +99,7 @@ the service serves; meanwhile data routes answer `503 NOT_READY`. See
 | `TILER_DB_PATH` | `/data/meta.sqlite` | SQLite file. |
 | `TILER_BLOB_DIR` | `/data/blobs` | Content-addressed blob root. |
 | `TILER_TMP_DIR` | `<TILER_BLOB_DIR>/../tmp` | Scratch dir for MHTML archive temp files. |
+| `TILER_KEEP_MHTML` | `false` | An MHTML upload is printed to PDF and rendered from that. `true` keeps the upload itself in the store next to the PDF (`GET /doc/{doc_id}?mhtml=true`); it applies to what is ingested from then on. |
 | `TILER_METADATA_SCHEMA_PATH` | `/config/metadata_schema.yaml` | Declared indexed-metadata schema (below). |
 | `TILER_LOG_LEVEL` | `INFO` | Logging level. Lines are `<time> <level> <logger> [<request id>]: <message>`; one `tiler.access` line per request (`GET /doc/…/tiles/0 200 0.012s`), probes and scrapes at `DEBUG`. |
 

@@ -32,7 +32,17 @@ Body fields:
 - `url` — the URL (required iff `doc_type=URL`).
 - `metadata` — a JSON **object** serialized as a string (optional).
 
-The upload is saved to disk first and hashed on the way; `doc_id = sha256(blob)`.
+A web page is printed to PDF once, here, and stored as that: its tiles are rendered from
+the PDF — a sheet of the print, one tile in size, is a tile — and Chromium takes no part
+in serving them.
+
+- `doc_type=URL`: the tiler opens the page itself; the stored document is the PDF
+  (`doc_type: PDF`, with `source_url`).
+- `doc_type=MHTML`: the document keeps its type and the `doc_id` of the upload; the
+  store keeps the PDF, and the upload itself only with `TILER_KEEP_MHTML=true`.
+
+The upload is saved to disk first and hashed on the way; `doc_id` is the sha256 of its
+bytes (for a URL, of the PDF its page was printed to).
 **Idempotent** on it: bytes the store already holds and serves are not rendered again
 (`result: idempotent`), and their metadata stays as it is — metadata changes through
 its own routes. A quarantined doc is rendered again, which lifts its quarantine. While
@@ -154,12 +164,17 @@ picks up the docs still at another `render_version` (a forced job is not resumed
 
 ### `GET /doc/{doc_id}` — download the original
 
-Returns the stored blob with its original `Content-Type` and
-`Content-Disposition: attachment`. HTTP `Range` is supported (`416` if not satisfiable).
+Returns the stored blob with its `Content-Type` and `Content-Disposition: attachment`:
+the document as it was uploaded or, of a URL or an MHTML upload, the PDF its page was
+printed to. HTTP `Range` is supported (`416` if not satisfiable).
+
+`?mhtml=true` returns an MHTML upload itself when the store kept it
+(`TILER_KEEP_MHTML=true` at its ingest), and `404 MHTML_NOT_KEPT` when it did not. For a
+document of another type the parameter means nothing.
 
 ### `DELETE /doc/{doc_id}` — delete (flag-guarded)
 
-Cascade-deletes rows and unlinks the blob. Disabled by default:
+Cascade-deletes rows and unlinks the document's files. Disabled by default:
 `405` unless `TILER_ALLOW_DELETE=true`.
 
 ---
@@ -220,7 +235,7 @@ Uniform JSON error envelope (the `Error` schema in `openapi.yaml`).
 | `400` | Unknown `doc_type`, `tile_num` out of range; in a search: an undeclared filter key (`UNDECLARED_FILTER_KEY`), a numeric op on a text field (`INVALID_FILTER_OP`), a value that does not fit the field's type (`INVALID_FILTER_VALUE`), a bad cursor (`INVALID_CURSOR`). |
 | `401` | Missing or wrong `TILER_API_KEY` (`UNAUTHORIZED`). |
 | `403` | SSRF policy block. |
-| `404` | Unknown `doc_id`; a tile, the tile stream or `GET /doc/{id}` of a doc whose ingest has not committed (`DOC_INCOMPLETE`). |
+| `404` | Unknown `doc_id`; a tile, the tile stream or `GET /doc/{id}` of a doc whose ingest has not committed (`DOC_INCOMPLETE`); `GET /doc/{id}?mhtml=true` of an MHTML upload the store did not keep (`MHTML_NOT_KEPT`). |
 | `405` | `DELETE` with `TILER_ALLOW_DELETE=false`. |
 | `409` | `image_hash` mismatch on regeneration (`RENDER_MISMATCH`); `POST /revision` while one runs (`REVISION_RUNNING`); an ingest of, or `DELETE` on, a doc another request is ingesting (`INGEST_IN_PROGRESS`). |
 | `410` | A tile or the tile stream of a quarantined doc (`QUARANTINED`). |

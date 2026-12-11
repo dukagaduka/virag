@@ -3,15 +3,19 @@
 An ingest is a stream of events (`events.py`) — `Begin`, a `Tile` per tile, then
 `Committed`:
 
-  1. The upload waits in `.incoming` while it renders (a URL is captured into one
-     first); its sha256 is the doc_id.
+  1. The upload waits in `.incoming` while it renders; its sha256 is the doc_id. A
+     URL is printed to PDF first, and that PDF is the upload. An MHTML upload is
+     printed to PDF as well — after step 3, so that bytes the store already serves
+     are not printed again — and rendered from it.
   2. Bytes the store already holds and serves are not rendered again: the stored doc is
      replayed (`Tiles.replay`).
   3. A new doc gets its row first, incomplete, so the consumer can refer to it from
      `begin`; the row's primary key settles who ingests the doc when two requests bring
      the same bytes (the other gets 409 INGEST_IN_PROGRESS).
   4. The tiles are rendered and kept in memory; the blob and the tile rows reach the
-     store together, in one commit. Nothing of a stored doc changes before it.
+     store together, in one commit. Nothing of a stored doc changes before it. Of an
+     MHTML upload the store keeps the PDF, and the upload itself only when told to
+     (TILER_KEEP_MHTML).
 
 Whatever ends an ingest without that commit — a failure, a client that went away —
 takes the spooled upload and the row it inserted along.
@@ -52,6 +56,7 @@ class Ingester:
         schema: MetadataSchema,
         *,
         render_version: str,
+        keep_mhtml: bool,
     ):
 
         self.store    = store
@@ -62,6 +67,7 @@ class Ingester:
         self.schema   = schema
 
         self.render_version = render_version
+        self.keep_mhtml     = keep_mhtml
 
 
     async def ingest(
@@ -146,9 +152,9 @@ class Ingester:
                     raise bad_request("url is required when doc_type=URL", "MISSING_URL")
 
                 upload = await self.blobs.spool(await self.capture.capture(url))
-                effective_type = DocType.MHTML
+                effective_type = DocType.PDF
                 source_url = url
-                mime = "multipart/related"
+                mime = media.MIME_BY_TYPE[DocType.PDF]
 
             else:
                 if upload is None:
@@ -198,8 +204,15 @@ class Ingester:
         store together with the blob, in one commit. A doc that exists but is not
         servable (quarantined) is rendered the same way, and nothing of it changes
         before that commit. An ingest that ends without it takes the row it inserted along.
+
+        An MHTML upload is printed to PDF here and rendered from that; the PDF is what
+        the store keeps as its blob.
         """
         doc_id = upload.doc_id
+        read_as, suffix = self.blobs.source(effective_type)
+
+        if read_as != effective_type:  # the stored file is the PDF the upload is printed to
+            mime = media.MIME_BY_TYPE[read_as]
 
         if row is None:
             if metadata is not None:
@@ -208,7 +221,7 @@ class Ingester:
             created = await self.store.begin_doc(
                 doc_id=doc_id,
                 doc_type=effective_type,
-                blob_rel_path=self.blobs.rel_path(doc_id),
+                blob_rel_path=self.blobs.rel_path(doc_id, suffix),
                 source_url=source_url,
                 mime_type=mime,
                 metadata=metadata,
@@ -222,6 +235,7 @@ class Ingester:
             raise self._in_progress(doc_id)
 
         begin = events.Begin(doc_id, effective_type, source_url, self.render_version)
+        pdf: Incoming | None = None
         committed = False
 
         try:
@@ -229,9 +243,13 @@ class Ingester:
             # any tile arrives.
             yield begin
 
+            if read_as != effective_type:
+                pdf = await self.blobs.spool(await self.capture.convert(upload.path))
+
+            rendered_file = pdf or upload
             staged: list[TileRow] = []
 
-            async with self.renderer.open(effective_type, upload.path, purpose="ingest", bulk=True) as doc:
+            async with self.renderer.open(read_as, rendered_file.path, purpose="ingest", bulk=True) as doc:
                 async with aclosing(doc.tiles()) as tiles:
                     async for tile in tiles:
                         staged.append(TileRow.from_rendered(doc_id, tile))
@@ -240,7 +258,11 @@ class Ingester:
                 height = doc.height
 
             # The blob first: one without tiles is inert, tiles without their blob are not.
-            await self.blobs.commit(upload)
+            await self.blobs.commit(rendered_file, doc_id, suffix)
+
+            if pdf is not None and self.keep_mhtml:
+                await self.blobs.commit(upload, suffix=self.blobs.MHTML)
+
             await self.store.replace_render(
                 doc_id,
                 height=height,
@@ -251,6 +273,9 @@ class Ingester:
             committed = True
 
         finally:
+            if pdf is not None:
+                await self._drop_upload(pdf)
+
             if row is None and not committed:
                 with anyio.CancelScope(shield=True):
                     await self.store.delete_doc(doc_id)

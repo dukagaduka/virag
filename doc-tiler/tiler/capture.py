@@ -1,12 +1,15 @@
-"""URL capture: fetch a page through the SSRF guard and snapshot it as MHTML.
+"""Web pages into documents: a page is printed to PDF once, at its ingest.
 
-The snapshot, not the live page, is what gets stored and rendered, so ingest and
-a tile request share one source of truth.
+A URL is fetched through the SSRF guard and printed; an MHTML upload is opened from its
+file and printed. The PDF, not the page, is what gets stored and rendered, so ingest
+and a tile request share one source of truth, and Chromium is not needed to serve a
+tile.
 """
 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 from tiler import metrics
 from tiler.config import CaptureSettings
@@ -48,7 +51,7 @@ class UrlCapture:
 
 
     async def capture(self, url: str) -> bytes:
-        """Validate `url` against the SSRF policy and snapshot it as an MHTML blob."""
+        """Validate `url` against the SSRF policy and print its page to PDF."""
         try:
             target = await self.policy.check_url(url)
 
@@ -58,7 +61,7 @@ class UrlCapture:
 
         log.info("fetching %s (resolved to %s)", url, ",".join(target.ips))
         proxy = self.guard_proxy.url if self.guard_proxy is not None else None
-        blob = await self.pool.browser_call(self.pool.browser.capture_url, url, proxy, bulk=True)
+        blob = await self.pool.browser_call(self.pool.browser.print_url, url, proxy, bulk=True)
 
         if self.guard_proxy is not None and self.guard_proxy.blocked:
             # Subresources may have been blocked; surface it without failing the capture.
@@ -66,3 +69,8 @@ class UrlCapture:
             self.guard_proxy.blocked.clear()
 
         return blob
+
+
+    async def convert(self, path: str | Path) -> bytes:
+        """Print the MHTML archive in the file at `path` to PDF."""
+        return await self.pool.browser_call(self.pool.browser.print_mhtml, str(path), bulk=True)

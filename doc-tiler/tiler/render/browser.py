@@ -4,9 +4,9 @@ Playwright's async API drives Chromium over CDP on the event loop — no extra
 threads. Concurrency is capped by a semaphore; a fresh BrowserContext per request
 gives isolation; the browser process is recycled after `RECYCLE_AFTER` renders.
 
-`BrowserPool` loads a document into a tab — a URL to snapshot it (`capture_url`), a
-stored MHTML archive to render it (`open_mhtml`) — and a `Tab` is that loaded document:
-its height, its capture whole or by rows.
+`BrowserPool` loads a document into a tab — a URL or an MHTML archive, to print the page
+to PDF (`print_url`, `print_mhtml`): a web page becomes a document once, at its ingest —
+and a `Tab` is that loaded document: its print, its height, its capture whole or by rows.
 """
 
 from __future__ import annotations
@@ -138,6 +138,24 @@ class BrowserPool:
             tab = await self._load(ctx, url)
 
             return await tab.mhtml()
+
+
+    async def print_url(self, url: str, proxy: str | None) -> bytes:
+        """Navigate to `url` and print the page to PDF — the blob we store.
+
+        The PDF, not the live page, is what later renders produce tiles from, so
+        ingest and a tile request share one source of truth.
+        """
+        async with self._context(proxy=proxy) as ctx:
+            tab = await self._load(ctx, url)
+
+            return await tab.pdf(self.height)
+
+
+    async def print_mhtml(self, path: str) -> bytes:
+        """Load the MHTML archive in the file at `path` and print the page to PDF."""
+        async with self.open_mhtml(path) as tab:
+            return await tab.pdf(self.height)
 
 
     @contextlib.asynccontextmanager
@@ -305,15 +323,50 @@ html { scroll-behavior: auto !important; }
     )
 
 
+    # What the page itself puts off until it is scrolled to (`loading="lazy"`) is asked
+    # for at once: it then does not depend on the walk.
+    LOAD_LAZY_JS = """() => {
+  for (const el of document.querySelectorAll('img[loading="lazy"], iframe[loading="lazy"]')) el.loading = 'eager';
+}"""
+
+    # How many pictures of the page are still on their way.
+    LOADING_IMAGES_JS = "() => Array.from(document.images).filter(img => !img.complete).length"
+
+    # The pictures the page shows, and how many of them hold nothing: [not loaded, shown].
+    UNLOADED_IMAGES_JS = """() => {
+  const shown = Array.from(document.images).filter(img => {
+    const box = img.getBoundingClientRect();
+    return box.width > 1 && box.height > 1;
+  });
+  return [shown.filter(img => !(img.complete && img.naturalWidth > 0)).length, shown.length];
+}"""
+
+    # A print repeats what is fixed on every sheet and holds what is sticky at the top
+    # of each. Unpinned, both are printed once, where they stand.
+    UNPIN_JS = """() => {
+  for (const el of document.querySelectorAll('*')) {
+    const position = getComputedStyle(el).position;
+    if (position === 'fixed') el.style.setProperty('position', 'absolute', 'important');
+    else if (position === 'sticky') el.style.setProperty('position', 'static', 'important');
+  }
+}"""
+
+
     def __init__(self, page: Any, settings: RenderSettings, width: int):
         self.page = page
         self.width = width  # of a tile
         self._s = settings
 
 
-    async def settle(self) -> None:
-        """Settle the page before a capture: await network idle, freeze animations, wait for fonts."""
-        if self._s.wait_network_idle:
+    async def settle(self, *, wait_idle: bool = True) -> None:
+        """Settle the page before a capture: await network idle, freeze animations, wait for fonts.
+
+        Network idle is worth waiting for once, when the page has just been loaded: a
+        page that has been idle is not waited for again — the wait returns at once,
+        whatever the page has asked for since — and one that never was takes the whole
+        timeout each time.
+        """
+        if wait_idle and self._s.wait_network_idle:
             with contextlib.suppress(Exception):
                 await self.page.wait_for_load_state("networkidle")
 
@@ -322,6 +375,62 @@ html { scroll-behavior: auto !important; }
 
         with contextlib.suppress(Exception):
             await self.page.evaluate("() => document.fonts.ready.then(() => true)")
+
+
+    async def pdf(self, sheet_height: int) -> bytes:
+        """Print the loaded page to PDF as the screen shows it, on sheets a tile wide and
+        `sheet_height` tall: what loads on scroll is loaded first, and nothing stays pinned."""
+        try:
+            await self.page.emulate_media(media="screen")
+            await self.page.evaluate(self.LOAD_LAZY_JS)
+            await self.scroll_through()
+            await self.wait_for_pictures()
+            await self.settle(wait_idle=False)
+            unloaded, shown = await self.page.evaluate(self.UNLOADED_IMAGES_JS)
+
+            # A picture the page never asked for, or one that failed: nothing to wait for,
+            # so it is said.
+            if unloaded:
+                log.warning("a page is printed with %d of its %d pictures not loaded", unloaded, shown)
+
+            await self.page.evaluate(self.UNPIN_JS)
+
+            return await self.page.pdf(
+                width=f"{self.width}px",
+                height=f"{sheet_height}px",
+                print_background=True,
+                margin={"top": "0", "right": "0", "bottom": "0", "left": "0"},
+            )
+
+        except Exception as exc:
+            raise self.failure(exc) from exc
+
+
+    async def scroll_through(self) -> None:
+        """Walk the page top to bottom, a screen at a time, so that what its scripts load
+        on scroll is there, and back up: TILER_SCROLL_LIMIT_PX down at most, each screen
+        given TILER_SCROLL_PAUSE_MS to ask for what it shows — the pictures themselves
+        are waited for after the walk (`wait_for_pictures`). The pauses are ours: in an
+        MHTML archive the page's own timers never fire."""
+        screen = self.page.viewport_size["height"]
+        y = 0
+
+        while y < min(await self.height(), self._s.scroll_limit_px):
+            await self.page.evaluate("y => window.scrollTo(0, y)", y)
+            await asyncio.sleep(self._s.scroll_pause_ms / 1000)
+            y += screen
+
+        await self.page.evaluate("() => window.scrollTo(0, 0)")
+
+
+    async def wait_for_pictures(self) -> None:
+        """Wait until no picture of the page is still loading, TILER_NAV_TIMEOUT_MS at
+        most: what the walk made the page ask for."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._s.nav_timeout_ms / 1000
+
+        while await self.page.evaluate(self.LOADING_IMAGES_JS) and loop.time() < deadline:
+            await asyncio.sleep(0.1)
 
 
     async def height(self) -> int:

@@ -125,6 +125,7 @@ async def info(request: Request) -> dict[str, Any]:
             "url_fetch_enabled": capture.url_fetch_enabled,
             "url_allow_private": capture.url_allow_private,
             "allow_delete": settings.api_settings.allow_delete,
+            "keep_mhtml": settings.store_settings.keep_mhtml,
             "ssrf_guard_proxy": state.capture.guard_proxy.url if state.capture.guard_proxy else None,
         },
         "pools": {

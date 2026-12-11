@@ -203,15 +203,24 @@ paths:
   /doc/{doc_id}:
     get:
       operationId: downloadOriginal
-      summary: Download the original stored blob.
+      summary: Download the stored blob.
       parameters:
         - { name: doc_id, in: path, required: true, schema: { type: string } }
+        - name: mhtml
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+          description: >
+            Return an MHTML upload itself instead of the PDF it was printed to. 404
+            (MHTML_NOT_KEPT) when the store did not keep it (TILER_KEEP_MHTML). Means
+            nothing for a document of another type.
       responses:
         '503': { $ref: '#/components/responses/NotReady' }
         '200':
           description: >
-            Original document bytes. Content-Type is the document's stored mime_type
-            (application/pdf, multipart/related, image/*), not a fixed type.
+            The document's bytes as they were uploaded or, of a URL or an MHTML upload,
+            the PDF its page was printed to. Content-Type is that file's mime type
+            (application/pdf, image/*, multipart/related with mhtml=true), not a fixed type.
           headers:
             Content-Disposition: { schema: { type: string } }
             Accept-Ranges:       { schema: { type: string } }
@@ -377,7 +386,10 @@ components:
   schemas:
     DocType:
       type: string
-      description: Declared document type. A stored doc is never URL (a URL ingest is stored as MHTML).
+      description: >
+        Declared document type. A stored doc is never URL: the page of a URL is printed
+        to PDF and stored as that. An MHTML upload keeps its type; its tiles are rendered
+        from the PDF it is printed to at its ingest.
       enum: [PDF, URL, MHTML, IMG]
 
     IngestResult:

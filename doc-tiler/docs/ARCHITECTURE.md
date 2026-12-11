@@ -33,9 +33,12 @@ embedding stage stores as its vector-DB payload to later ask for the tile
    `TILER_TILE_HEIGHT = 1024`. Matches the target embedder (Qwen3-VL-Embedding). A
    DB/volume is bound to one geometry for life (see "Geometry guard" below).
 2. **Do not persist tiles.** Persist the original blob + metadata; regenerate any
-   tile deterministically.
-3. **`doc_id = sha256(stored_blob_bytes)` (hex).** Content-addressed ⇒ idempotent,
-   deduplicated.
+   tile deterministically. A web page is persisted as the PDF it is printed to at its
+   ingest — a source, like any other, not its pictures.
+3. **`doc_id` = sha256 of the document's bytes as they arrived (hex)**; for a URL, of
+   the PDF its page was printed to. Content-addressed ⇒ idempotent, deduplicated. An
+   MHTML upload is the one document whose stored file — its PDF — does not hash to
+   its `doc_id`.
 4. **A tile is `(doc_id, tile_num)`.** No separate `tile_id`; `tile_num` is 0-based.
 5. **Metadata never affects `doc_id`.** Mutable annotation over immutable content.
 6. **Reproducible rendering:** pinned Chromium, fixed viewport/fonts/DSR=1.
@@ -59,8 +62,9 @@ writer and fight over the volume. Scale with more containers.
 
 ### Layer 2 — browser (Playwright/Chromium), I/O-bound
 
-Web render / MHTML capture is mostly *waiting* (nav, network, JS, layout) — I/O, not
-Python CPU. Playwright async runs on the event loop over CDP; no extra thread. Cap
+Chromium works at an ingest only: a URL or an MHTML upload is printed to PDF once, and
+its tiles are rendered from the PDF by the workers below. Printing a page is mostly
+*waiting* (nav, network, JS, layout) — I/O, not Python CPU. Playwright async runs on the event loop over CDP; no extra thread. Cap
 concurrent renders with `asyncio.Semaphore(TILER_N_BROWSERS)` (each open context costs
 Chromium RAM/CPU).
 
@@ -104,10 +108,10 @@ How the rows are produced is the document's own business:
     downscales them to `W`;
   - `ImageReader` decodes the image once (a JPEG straight at a 1/2ᵏ scale when that
     still covers `W`) and crops.
-- `MhtmlDocument` loads the archive in a Chromium tab on the event loop: one full-page
-  capture up to `TILER_SAFE_FULLPAGE_PX` (cached per document), a clip capture per tile
-  beyond it; the workers encode. The path is chosen by `H` alone, so ingest and
-  a tile request always take the same one.
+- A web page has no renderer of its own: it is printed to PDF when it is ingested
+  (`capture.py`, `BrowserPool.print_url` / `print_mhtml`) and is a PDF from then on.
+  `BlobStore.source` says what a document's tiles are rendered from — for an MHTML
+  upload the PDF stored next to its name, for any other document itself.
 
 `RenderPool` (`render/pool.py`) only executes: it runs a task in a render worker or
 hands out a Chromium slot, bounds the work and keeps itself alive, and knows nothing
@@ -155,9 +159,14 @@ is expensive to start; keep it warm and shared behind a semaphore.
   → batches of ≤16 tiles fan out across the pool (a task carries the file's path, never
   its bytes) → each batch's tiles go to the stream in order → the commit moves the blob
   into the store and writes all the tile rows in one transaction.
-- **URL ingest:** handler takes the browser semaphore → Playwright navigates +
-  `captureSnapshot(mhtml)` → releases → the snapshot is stored and read like any MHTML
-  archive → DB → response.
+- **URL ingest:** handler takes the browser semaphore → Playwright navigates, walks
+  the page through and prints it to PDF → releases → the PDF is spooled and ingested
+  like any PDF.
+- **MHTML ingest:** the upload is spooled and hashed (its `doc_id`) → the row goes in
+  → Chromium opens the archive and prints it to PDF → the PDF is rendered like any PDF
+  → the commit stores the PDF as `<hash>.pdf` and, with `TILER_KEEP_MHTML`, the upload
+  as `<hash>.mhtml`. Bytes the store already serves are known by their hash before
+  any print.
 
 ### Tile cache
 
@@ -181,8 +190,6 @@ waits for that task:
 What is cached:
 
 - Key `(doc_id, tile_num)` → final JPEG bytes (all types).
-- Web/MHTML additionally caches the full-page capture per document (in the render pool)
-  so sequential strip requests reuse one render.
 
 ---
 
@@ -210,9 +217,9 @@ CREATE TABLE IF NOT EXISTS service_meta (
 );
 
 CREATE TABLE IF NOT EXISTS docs (
-    doc_id         TEXT PRIMARY KEY,     -- sha256(blob) hex
-    doc_type       TEXT NOT NULL,        -- 'PDF' | 'MHTML' | 'IMG' (URL stored as MHTML)
-    blob_rel_path  TEXT NOT NULL,        -- 'ab/cd/<hash>' relative to TILER_BLOB_DIR
+    doc_id         TEXT PRIMARY KEY,     -- sha256 of the upload, hex (URL: of the PDF its page was printed to)
+    doc_type       TEXT NOT NULL,        -- 'PDF' | 'MHTML' | 'IMG' (a URL is stored as PDF)
+    blob_rel_path  TEXT NOT NULL,        -- 'ab/cd/<hash>' relative to TILER_BLOB_DIR; '…<hash>.pdf' for an MHTML upload
     source_url     TEXT,                 -- original URL if fetched, else NULL
     height         INTEGER NOT NULL,     -- height of the document image at tile width (PDF: its pages, stacked)
     tile_count     INTEGER NOT NULL,
@@ -280,7 +287,9 @@ are stored in `tiles`.
 **Reverse (a tile request):** nothing to compute — the tile's stored rows are read back from
 the blob. Ingest is the only place a document is cut, so the two cannot drift.
 
-### 5.1 Web / MHTML / IMG — portrait strips
+### 5.1 IMG — portrait strips
+
+The image is resized proportionally to width `W`, then cut:
 
 ```
 tiles = []; offset = 0
@@ -318,9 +327,17 @@ Where the pages sit is not stored: the `PdfReader` works it out from the blob wh
 opens the document (page boxes only, no rasterization) and maps a tile's rows to their
 page.
 
-### 5.3 IMG
+### 5.3 Web pages (URL, MHTML)
 
-As for Web/MHTML/IMG (portrait strips) above, after proportional resize to width `W`.
+The page is printed to PDF on sheets `W` × `TH` px and cut as a PDF (5.2): with slicing
+off, a sheet is a tile. Chromium breaks the sheets between lines, table rows and
+pictures, so a tile never starts mid-line — at the price of some blank space at the
+bottom of a sheet; `TILER_TILE_OVERLAP` plays no part. A page with something wider than
+`W` is laid out wider and scaled down to fit the sheet: nothing is cut off, the text
+comes out smaller.
+
+Chromium makes its sheets in steps of its own: asked for 875 × 1024 px it prints on
+876.16 × 1024, and at tile width such a sheet is a tile 1023 px tall.
 
 ### 5.4 Alignment
 
@@ -447,13 +464,13 @@ deployment.
 
 `image_hash` (stored at ingest or revision) is the anchor: a tile request (`verify=true`, the default)
 recomputes and compares. Since every served doc was rendered by the current
-`render_version`, a mismatch can only be non-determinism (web/MHTML re-render drift, a
-base-image change `render_version` does not see) and always answers `409`. PDF/IMG are
-byte-deterministic, so a mismatch there is a bug.
+`render_version`, a mismatch can only be non-determinism (a base-image change
+`render_version` does not see) and always answers `409`. PDF/IMG are byte-deterministic
+— and a web page is a PDF by the time it is stored — so a mismatch is a bug.
 
 ---
 
-## 8. Rendering determinism (Chromium)
+## 8. Printing web pages (Chromium)
 
 Pin the Chromium build (`TILER_CHROMIUM_REVISION`, baked in; no auto-update). Launched
 headless via Playwright (`headless=True` runs the lightweight `chromium-headless-shell`;
@@ -471,12 +488,23 @@ static MHTML archive and would stall every render. Launch flags:
 --disable-lcd-text --disable-dev-shm-usage --mute-audio` plus background-throttle
 disables.
 
-For `doc_type=URL` the browser snapshots the page to MHTML first, and that blob — not
-the live page — is what gets tiled, so ingest and a tile request render the same source.
-Tall pages (> `TILER_SAFE_FULLPAGE_PX`) are captured per-strip via
-`page.screenshot(clip=...)` with a viewport-relative clip, scrolling into view so lazy
-content rasterizes. Ingest and regeneration call the *same* functions in
-`render/pixels.py`.
+A page is printed, not screenshot (`Tab.pdf`): screen styles
+(`emulate_media("screen")`), backgrounds on, no margins, sheets `W` × `TH` px. Before
+the print, pictures the page puts off until they are scrolled to (`loading="lazy"`) are
+asked for at once, and the page is walked top to bottom a screen at a time, so that
+what its scripts load on scroll is there (`TILER_SCROLL_LIMIT_PX` down at most: a feed that grows as it is
+scrolled has no bottom; each screen is given `TILER_SCROLL_PAUSE_MS` to ask for what
+it shows), and whatever is `position: fixed` or `sticky` is unpinned — a print would
+repeat it on every sheet. The pauses of the walk are the tiler's own: inside an MHTML
+archive the page's timers never fire. After the walk the pictures still on their way
+are waited for (network idle cannot be: once a page has been idle, the wait for it
+returns at once). A picture the page never asked for, or one that failed, leaves
+nothing to wait for, so it is said: a WARNING with the number of pictures that hold
+nothing when the page is printed.
+
+The PDF — not the live page — is what gets tiled, so ingest and a tile request render
+the same source, and whatever Chromium does differently from one run to the next ends
+at the ingest: a stored page is rendered by MuPDF like any PDF.
 
 ---
 
@@ -583,7 +611,7 @@ tiler/
   ingest.py          # Ingester: a document's way into the store (spool, render, one commit) and out of it
   events.py          # what a tile stream consists of: Begin, Tile, Committed (Error on the wire); an event's NDJSON line
   tiles.py           # Tiles: a stored doc's tiles by its id, rendered from its blob (one tile, or its event stream); the tile cache
-  capture.py         # URL capture: SSRF policy + guard proxy + MHTML snapshot
+  capture.py         # web pages into documents: SSRF policy + guard proxy; a URL or an MHTML upload printed to PDF
   metadata.py        # the declared metadata schema: MetadataSchema (load, validation, CREATE INDEX statements) and its Fields (expr, coerce)
   revision.py        # serving gate + the job that brings stored docs to the current render_version
   config.py          # the TILER_* variables in sections (geometry, pixel, render, store, capture, revision, api) + render_version
@@ -598,7 +626,7 @@ tiler/
           pool.py       # RenderPool: pebble process pool (memory cap, timeout), Chromium, bulk slots
           worker.py     # Worker: what runs in a worker process — its tasks (cut a document, render its tiles) and the reader it keeps open
           params.py     # RenderParams: the geometry and pixel settings as the render layer (and every worker) takes them
-          browser.py  pixels.py  geometry.py  types.py  # Chromium (BrowserPool loads a document, Tab captures it); pixel primitives; Tile/Tiling; result dataclasses
+          browser.py  pixels.py  geometry.py  types.py  # Chromium (BrowserPool loads a page, Tab prints it); pixel primitives; Tile/Tiling; result dataclasses
   store/  blobs.py  meta.py  cache.py
   ssrf.py  ssrf_proxy.py  hashing.py               # SsrfPolicy (what a URL ingest may reach) + the proxy that pins Chromium to it + sha256
 ```

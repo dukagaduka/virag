@@ -135,11 +135,12 @@ class Tiles:
     ) -> AsyncIterator[RenderedTile]:
         """Tiles of a stored doc rendered in one render, in tile order, as they were cut
         at ingest."""
-        self.blobs.require(row.doc_id)
+        read_as, suffix = self.blobs.source(row.doc_type)
+        self.blobs.require(row.doc_id, suffix)
         cut = [Tile(tile_row.tile_num, tile_row.offset, tile_row.height) for tile_row in tile_rows]
 
         async with self.renderer.open(
-            row.doc_type, self.blobs.path(row.doc_id), purpose="tiles", bulk=bulk, height=row.height
+            read_as, self.blobs.path(row.doc_id, suffix), purpose="tiles", bulk=bulk, height=row.height
         ) as doc:
             async with aclosing(doc.tiles(cut)) as tiles:
                 async for tile in tiles:

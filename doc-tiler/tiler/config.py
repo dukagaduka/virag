@@ -219,6 +219,11 @@ class RenderSettings(_Section):
     nav_timeout_ms: int = 30000
     wait_network_idle: bool = True
     safe_fullpage_px: int = 30000               # a page taller than this is captured tile by tile
+    # Before a web page is printed it is walked top to bottom, a screen at a time, so
+    # that what loads on scroll is there: how far down (a feed that grows as it is
+    # scrolled has no bottom), and what each screen is given to ask for what it shows.
+    scroll_limit_px: int = Field(60000, gt=0)
+    scroll_pause_ms: int = Field(300, ge=0)
 
 
     # What an unset pool size stops at. A worker is a process that takes ~130 MB idle
@@ -270,6 +275,9 @@ class StoreSettings(_Section):
     tmp_dir: str = ""                           # defaults to <blob_dir>/../tmp
     metadata_schema_path: str = "/config/metadata_schema.yaml"
     max_doc_bytes: int = Field(67_108_864, gt=0)
+    # An MHTML upload is printed to PDF and rendered from that; on, the upload itself
+    # stays in the store next to the PDF (GET /doc/{doc_id}?mhtml=true).
+    keep_mhtml: bool = False
 
 
     @property

@@ -90,7 +90,16 @@ async def lifespan(app: FastAPI):
         capture = UrlCapture(settings.capture_settings, pool)
 
         tiles = Tiles(store, blobs, renderer, settings.render_settings)
-        ingester = Ingester(store, blobs, renderer, capture, tiles, schema, render_version=render_version)
+        ingester = Ingester(
+            store,
+            blobs,
+            renderer,
+            capture,
+            tiles,
+            schema,
+            render_version=render_version,
+            keep_mhtml=settings.store_settings.keep_mhtml,
+        )
         revision = Revision(store, blobs, renderer, tiles, settings.revision_settings, render_version=render_version)
 
         # The SSRF guard proxy first: Chromium starts knowing whether it goes through one.

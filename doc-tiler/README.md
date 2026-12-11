@@ -55,9 +55,9 @@ Interactive API docs: <http://localhost:8080/docs>. Runtime introspection (geome
 1. **Geometry is fixed and global** (`875 × 1024`), matching the Qwen3-VL embedder. A
    volume is bound to one geometry for life.
 2. **Tiles are never persisted** — the original blob plus deterministic rendering is the
-   source of truth.
-3. **`doc_id = sha256(blob)`** — content-addressed, so ingest is idempotent and
-   deduplicated.
+   source of truth. A web page is stored as the PDF it is printed to at its ingest.
+3. **`doc_id` = sha256 of the document's bytes** — content-addressed, so ingest is
+   idempotent and deduplicated.
 4. **A tile is `(doc_id, tile_num)`** — `tile_num` is 0-based; there is no separate tile
    id.
 5. **Metadata never affects `doc_id`** — mutable annotation over immutable content.
@@ -92,12 +92,12 @@ tests/            the suite (see below)
 ```bash
 mamba run -n tiler pip install -e '.[dev]'
 mamba run -n tiler python -m pytest -q                    # browser tests skip without Chromium libs
-docker compose --profile test run --rm tests              # full suite incl. MHTML rendering
+docker compose --profile test run --rm tests              # full suite incl. the printing of web pages
 ```
 
 The suite covers round-trip identity per doc type, idempotency (asserted against the
 render counter), the tiling geometry property over random heights and overlaps,
 expression-index usage via `EXPLAIN QUERY PLAN`, metadata CRUD with
 immediate index visibility, cursor pagination, the fatal geometry guard, SSRF blocking,
-cache coalescing, `/healthz` latency under concurrent ingests, and MHTML re-render
-determinism.
+cache coalescing, `/healthz` latency under concurrent ingests, and web pages: printed
+to PDF at their ingest, rendered without Chromium after it.

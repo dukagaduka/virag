@@ -286,9 +286,10 @@ class Revision:
     async def _revise_doc(self, row: DocRow) -> None:
         """Re-render one stored doc from its blob and swap its tiles and height in place
         at the current render_version (doc_id and metadata are untouched)."""
-        self.blobs.require(row.doc_id)
+        read_as, suffix = self.blobs.source(row.doc_type)
+        self.blobs.require(row.doc_id, suffix)
 
-        async with self.renderer.open(row.doc_type, self.blobs.path(row.doc_id), purpose="revise") as doc:
+        async with self.renderer.open(read_as, self.blobs.path(row.doc_id, suffix), purpose="revise") as doc:
             staged = [TileRow.from_rendered(row.doc_id, tile) async for tile in doc.tiles()]
             height = doc.height
 
