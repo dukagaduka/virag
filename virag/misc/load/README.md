@@ -18,7 +18,7 @@ The stub is a little nastier than a real upstream where that costs nothing: it s
 closing `data: [DONE]` cut in two chunks.
 
 `VIRAG_IMAGE` / `TILER_IMAGE` choose the images under test (default `virag:2.0.0`,
-`tiler:4.0.0`); `EMBED_*`, `SCORE_*`, `VLM_*` set the stub's capacities and latencies
+`tiler:5.0.0`); `EMBED_*`, `SCORE_*`, `VLM_*` set the stub's capacities and latencies
 (see `stub.py`). `LOAD_LOG_LEVEL=INFO` makes virag and the tiler log every request.
 
 The run: seed a corpus → load (chats with RAG, half of them streamed; enrolls and

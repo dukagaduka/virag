@@ -52,7 +52,7 @@ services:
   virag-b: *virag
 
   tiler:
-    image: ${TILER_IMAGE:-tiler:4.0.0}
+    image: ${TILER_IMAGE:-tiler:5.0.0}
     restart: "no"
     shm_size: "1gb"
     environment:
