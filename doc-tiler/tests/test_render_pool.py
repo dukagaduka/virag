@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import base_env, png_form, running_app, make_png
+from conftest import base_env, make_pdf, png_form, running_app, make_png
 
 from tiler.config import GeometrySettings, PixelSettings, RenderSettings
 from tiler.errors import ApiError
@@ -20,6 +20,7 @@ from tiler.models import DocType
 from tiler.render.geometry import Tile, Tiling
 from tiler.render.pool import RenderPool
 from tiler.render.params import RenderParams
+from tiler.render.renderer import Renderer
 from tiler.render.worker import Worker
 
 
@@ -126,6 +127,30 @@ async def test_a_cancelled_task_stops_its_worker(tmp_path):
         started = time.perf_counter()
         assert await pool.run(abs, -2) == 2                          # the only worker is free again
         assert time.perf_counter() - started < 15
+
+    finally:
+        await pool.stop()
+
+
+async def test_a_stream_left_half_way_leaves_no_batch_behind(tmp_path):
+    """The batches still rendering when their stream is closed are stopped and gone with it."""
+    pool = await _started(_settings(tmp_path, n_render_workers=2))
+    renderer = Renderer(pool)
+    path = tmp_path / "doc.pdf"
+    path.write_bytes(make_pdf(pages=40))
+
+    try:
+        height, cut = await renderer.cut(DocType.PDF, path)
+        tasks_before = asyncio.all_tasks()
+        stream = renderer.tiles(DocType.PDF, path, cut, purpose="tiles")
+
+        assert (await anext(stream)).tile_num == 0
+        assert len(asyncio.all_tasks()) > len(tasks_before)           # later batches are on their way
+
+        await stream.aclose()
+
+        assert asyncio.all_tasks() == tasks_before
+        assert await pool.run(abs, -2) == 2                           # the pool serves on
 
     finally:
         await pool.stop()

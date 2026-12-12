@@ -77,7 +77,8 @@ tiler/            the service package
   config.py       the TILER_* variables in sections, geometry/pixel tiers, render_version
   volume.py       the volume opened: DB + blobs, the startup geometry guard, metadata indexes
   api/            ingest, tiles, docs, metadata, search, revision, ops
-  render/         renderer (file → tiles), documents, readers (PDF, images), pool (render workers + Chromium), browser, geometry, types
+  render/         renderer (file → tiles: cut, tiles), readers (PDF, images), pool (render workers), worker, geometry, types
+  browser.py      Chromium: a web page printed to PDF at its ingest
   store/          blobs (content-addressed FS), meta (SQLite), cache (async LRU)
   metadata.py     the declared metadata schema: MetadataSchema and its Fields (expr, validation)
   ssrf.py ssrf_proxy.py   SsrfPolicy + the proxy that pins Chromium to it

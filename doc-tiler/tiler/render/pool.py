@@ -1,6 +1,6 @@
 """RenderPool: where rendering runs — the process pool of render workers.
 
-It only executes: a document (`documents.py`) hands it a task for the workers, and the
+It only executes: the Renderer (`renderer.py`) hands it a task for the workers, and the
 pool bounds the work (bulk slots, worker memory, task time) and keeps itself alive. It
 knows nothing about document types.
 
@@ -85,6 +85,12 @@ class RenderPool:
     # ------------------------------------------------------------------ #
     # work
     # ------------------------------------------------------------------ #
+    def slots(self, bulk: bool) -> int:
+        """How many tasks this kind of work may have in the workers at once: the bulk
+        slots for background work, the whole pool for a request that is waited for."""
+        return self.settings.bulk_render_workers if bulk else self.settings.render_workers
+
+
     async def run(self, fn: Callable[..., Any], *args: Any, bulk: bool = False) -> Any:
         """Run `fn(*args)` in a render worker, mapping render failures to API errors."""
         async with (self._bulk_cpu if bulk else nullcontext()):

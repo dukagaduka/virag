@@ -249,13 +249,14 @@ class Ingester:
             rendered_file = pdf or upload
             staged: list[TileRow] = []
 
-            async with self.renderer.open(read_as, rendered_file.path, purpose="ingest", bulk=True) as doc:
-                async with aclosing(doc.tiles()) as tiles:
-                    async for tile in tiles:
-                        staged.append(TileRow.from_rendered(doc_id, tile))
-                        yield events.Tile(tile)
+            height, cut = await self.renderer.cut(read_as, rendered_file.path, bulk=True)
 
-                height = doc.height
+            async with aclosing(
+                self.renderer.tiles(read_as, rendered_file.path, cut, purpose="ingest", bulk=True)
+            ) as tiles:
+                async for tile in tiles:
+                    staged.append(TileRow.from_rendered(doc_id, tile))
+                    yield events.Tile(tile)
 
             # The blob first: one without tiles is inert, tiles without their blob are not.
             await self.blobs.commit(rendered_file, doc_id, suffix)

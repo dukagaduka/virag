@@ -289,9 +289,12 @@ class Revision:
         read_as, suffix = self.blobs.source(row.doc_type)
         self.blobs.require(row.doc_id, suffix)
 
-        async with self.renderer.open(read_as, self.blobs.path(row.doc_id, suffix), purpose="revise") as doc:
-            staged = [TileRow.from_rendered(row.doc_id, tile) async for tile in doc.tiles()]
-            height = doc.height
+        path = self.blobs.path(row.doc_id, suffix)
+        height, cut = await self.renderer.cut(read_as, path)
+        staged = [
+            TileRow.from_rendered(row.doc_id, tile)
+            async for tile in self.renderer.tiles(read_as, path, cut, purpose="revise")
+        ]
 
         await self.store.replace_render(
             row.doc_id,

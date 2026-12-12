@@ -85,37 +85,38 @@ timeout=...)`, awaited through `asyncio.wrap_future`.
 The render pool uses the **`spawn`** start method: the parent runs an event loop and
 Playwright threads, and forking those into workers deadlocks.
 
-### Documents, readers and the RenderPool
+### The Renderer, readers and the RenderPool
 
 Every document, whatever its format, is **one image of width `W` and height `H`**, and
 a tile is a run of its rows `[offset, offset + height)`. The service works on that
 alone, and there is one way from a file to its tiles — the `Renderer`
-(`render/renderer.py`): an ingest, a revision and a request for a stored doc's tiles all
-open the document through it (`renderer.open(...)`) and read `doc.tiles()`. The document
-(`render/documents.py`) measures itself and cuts itself into tiles, unless the cut is given, and renders them
-batch by batch — how a format is cut and rendered are its two hooks (`_cut`, `_render`). Each tile's `offset` and
-`height` are stored with it, so a tile request and a stored doc's stream pass that cut back
-and never cut the document again. The Renderer also records every render in the metrics
-(`path` = ingest / tiles / revise).
+(`render/renderer.py`), which takes two requests: `cut(doc_type, path)` measures the
+document and cuts it into tiles, `tiles(doc_type, path, cut)` renders the tiles of a cut,
+in tile order. An ingest and a revision ask for both; each tile's `offset` and `height`
+are stored with it, so a tile request and a stored doc's stream pass that cut back and
+never cut the document again. The Renderer knows no format: it splits the tiles into
+batches — tasks for the render workers, as many at once as the pool gives this kind of
+work — and keeps their order. The batches of a stream belong to it: when it ends, by
+exhaustion, a failure or a consumer that went away, the ones still rendering are stopped
+and waited for. The Renderer also records every render in the metrics (`path` = ingest
+/ tiles / revise).
 
-How the rows are produced is the document's own business:
+How the rows are produced is the business of the format's **reader**
+(`render/readers.py`), which exists only inside the render workers:
 
-- `WorkerDocument` (PDF, images) works entirely inside the render workers, through the
-  format's **reader** (`render/readers.py`), which exists only there:
-  - `PdfReader` stacks the pages top to bottom — where each page sits is known to it
-    alone — and rasterizes just the requested rows of a page from its display list (the
-    page is parsed once), at `TILER_PDF_DPI` but never wider than 4 × `W`, then
-    downscales them to `W`;
-  - `ImageReader` decodes the image once (a JPEG straight at a 1/2ᵏ scale when that
-    still covers `W`) and crops.
-- A web page has no renderer of its own: it is printed to PDF when it is ingested
+- `PdfReader` stacks the pages top to bottom — where each page sits is known to it
+  alone — and rasterizes just the requested rows of a page from its display list (the
+  page is parsed once), at `TILER_PDF_DPI` but never wider than 4 × `W`, then
+  downscales them to `W`;
+- `ImageReader` decodes the image once (a JPEG straight at a 1/2ᵏ scale when that
+  still covers `W`) and crops.
+- A web page has no reader of its own: it is printed to PDF when it is ingested
   (`capture.py`, `BrowserPool.print_url` / `print_mhtml`) and is a PDF from then on.
   `BlobStore.source` says what a document's tiles are rendered from — for an MHTML
   upload the PDF stored next to its name, for any other document itself.
 
-`RenderPool` (`render/pool.py`) only executes: it runs a task in a render worker or
-hands out a Chromium slot, bounds the work and keeps itself alive, and knows nothing
-about document types. A worker task names a document by type and path (never its
+`RenderPool` (`render/pool.py`) only executes: it runs a task in a render worker,
+bounds the work and keeps itself alive, and knows nothing about document types. A worker task names a document by type and path (never its
 bytes); the worker opens the reader for it and keeps it open between the tasks of one
 document, so a PDF stays parsed. The render params are the same for every task, so a
 worker gets them once, at start.
@@ -620,8 +621,7 @@ tiler/
   media.py  metrics.py  errors.py  models.py  responses.py  # mime sniff, Prometheus, error envelope, pydantic, orjson response
   request_id.py      # RequestId: the request's id (X-Request-ID, virag sends its own) in every log line and on every answer; the access line
   api/  deps.py  ingest.py  tiles.py  docs.py  metadata.py  search.py  revision.py  ops.py
-  render/ renderer.py   # Renderer: the one way from a document's file to its tiles; records the renders
-          documents.py  # what gets rendered: WorkerDocument (PDF, images)
+  render/ renderer.py   # Renderer: the one way from a document's file to its tiles — cut, tiles; batches and their order; records the renders
           readers.py    # DocumentReader: PdfReader, ImageReader — a format read as one image, inside a worker
           pool.py       # RenderPool: pebble process pool (memory cap, timeout), bulk slots
           worker.py     # Worker: what runs in a worker process — its tasks (cut a document, render its tiles) and the reader it keeps open
