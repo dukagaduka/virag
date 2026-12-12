@@ -220,7 +220,7 @@ curl -s -X POST localhost:8080/docs/search -H 'content-type: application/json' \
 | `GET /schema/metadata` | The operator-declared metadata schema (which keys are searchable). |
 | `GET /info` | Effective geometry, `render_version`, `volume_id`, pixel tier, revision status (`revision.serving`), policies, pool + cache stats, doc count. |
 | `GET /healthz` | Liveness — touches nothing, stays fast under load; the container `HEALTHCHECK`. |
-| `GET /readyz` | Readiness — checks DB, blob dir, Chromium pool and the revision gate; `503` when not ready (`checks.revision`, `checks.quarantined`). |
+| `GET /readyz` | Readiness — checks DB, blob dir, the render pool and the revision gate; `503` when not ready (`checks.revision`, `checks.quarantined`). `checks.browser` tells whether Chromium is up; without it the tiler stays ready — it serves every stored document — and only the ingest of a URL or an MHTML upload fails (`502 BROWSER_UNAVAILABLE`). |
 | `GET /revision` | Revision status (see above). |
 | `GET /metrics` | Prometheus metrics (see [METRICS.md](METRICS.md)). |
 

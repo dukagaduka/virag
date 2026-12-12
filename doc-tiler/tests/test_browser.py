@@ -244,6 +244,25 @@ async def test_readyz_reports_the_browser(browser_env, tmp_path):
         assert body["checks"]["browser"] == "ok"
 
 
+async def test_without_chromium_the_tiler_is_ready_and_only_web_ingests_fail(browser_env):
+    """Chromium prints pages at their ingest and serves nothing: losing it does not make
+    the tiler unready."""
+    async with running_app(browser_env) as (client, state):
+        doc_id = (await client.post("/doc", **mhtml_form(mhtml_fixture(rows=6)))).json()["doc_id"]
+        await state.tiles.cache.invalidate(lambda key: True)
+        await state.printer.browser.stop()
+
+        ready = await client.get("/readyz")
+        assert ready.status_code == 200
+        assert ready.json()["checks"]["browser"].startswith("unavailable")
+
+        assert (await client.get(f"/doc/{doc_id}/tiles/0")).status_code == 200
+
+        refused = await client.post("/doc", **mhtml_form(mhtml_fixture(rows=7)))
+        assert refused.status_code == 502
+        assert refused.json()["error"]["code"] == "BROWSER_UNAVAILABLE"
+
+
 async def test_url_ingest_end_to_end(tmp_path):
     """A real fetch through the SSRF guard proxy, against a local origin.
 

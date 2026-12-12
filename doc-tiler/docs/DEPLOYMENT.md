@@ -148,8 +148,10 @@ mkdir -p ./data && sudo chown -R 10001:10001 ./data
 - **Liveness:** `GET /healthz` (touches nothing, stays fast under load). The image
   `HEALTHCHECK` and the Compose healthcheck use it, so an hours-long revision never marks
   the container unhealthy (and an orchestrator never kills it mid-way).
-- **Readiness:** `GET /readyz` — checks DB, blob dir, the render pool, Chromium and the
-  revision gate; `503` when not ready. Route traffic on it (load balancer / Kubernetes readiness).
+- **Readiness:** `GET /readyz` — checks DB, blob dir, the render pool and the revision
+  gate; `503` when not ready. Route traffic on it (load balancer / Kubernetes readiness).
+  Chromium is reported there (`checks.browser`) and does not decide it: without Chromium
+  every stored document is served, and only the ingest of a URL or an MHTML upload fails.
 - Run **one** uvicorn worker per container (`--workers 1`). Concurrency comes from the
   event loop plus the browser/render pools, not from workers — multiple workers would each
   spawn their own Chromium pool and SQLite writer and fight over the volume. **Scale

@@ -78,5 +78,5 @@ rate(tiler_cache_total[5m])`. Live per-cache stats are also on `GET /info`.
 | SSRF probing | `increase(tiler_ssrf_blocked_total[15m])` unexpectedly high |
 
 Liveness/readiness are separate from metrics: `GET /healthz` (liveness, touches
-nothing) and `GET /readyz` (checks DB, blob dir, Chromium pool and the revision gate;
+nothing) and `GET /readyz` (checks DB, blob dir, the render pool and the revision gate;
 `503` when not ready).

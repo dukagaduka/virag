@@ -39,10 +39,11 @@ async def healthz() -> dict[str, str]:
 
 
 @router.get(
-    "/readyz", summary="Readiness (DB, blob dir, Chromium pool, revision gate).", operation_id="readyz"
+    "/readyz", summary="Readiness (DB, blob dir, render pool, revision gate).", operation_id="readyz"
 )
 async def readyz(request: Request) -> Response:
-    """Readiness probe checking the DB, blob dir, render pool, Chromium and revision gate."""
+    """Readiness probe checking the DB, blob dir, render pool and revision gate; it tells
+    whether Chromium is up as well."""
     state = request.app.state
     checks: dict[str, Any] = {}
     ok = True
@@ -71,11 +72,11 @@ async def readyz(request: Request) -> Response:
 
     browser = state.printer.browser
 
+    # Chromium prints the web pages being ingested and serves nothing: without it every
+    # stored document is served, and only the ingest of a URL or an MHTML upload fails
+    # (502 BROWSER_UNAVAILABLE). So it is told here, and the tiler stays ready.
     if state.settings.render_settings.browser_enabled:
         checks["browser"] = "ok" if browser.available else f"unavailable: {browser.start_error}"
-
-        if not browser.available:
-            ok = False
 
     else:
         checks["browser"] = "disabled"

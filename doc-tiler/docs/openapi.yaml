@@ -365,7 +365,7 @@ paths:
     get:
       security: []
       operationId: readyz
-      summary: Readiness (DB, blob dir, Chromium pool, revision gate).
+      summary: Readiness (DB, blob dir, render pool, revision gate); checks.browser tells whether Chromium is up.
       responses:
         '200': { description: Ready. }
         '503': { description: Not ready — including while a revision is pending or running (checks.revision). }
