@@ -17,11 +17,11 @@ from tiler.api import search as search_api
 from tiler.api import tiles as tiles_api
 from tiler.api.deps import require_api_key, require_serving
 from tiler.browser import BrowserPool
-from tiler.capture import UrlCapture
 from tiler.config import ConfigError, Settings, configure_logging
 from tiler.errors import install_error_handlers
 from tiler.ingest import Ingester
 from tiler.metadata import MetadataSchema, SchemaError
+from tiler.printer import PagePrinter
 from tiler.render.pool import RenderPool
 from tiler.render.params import RenderParams
 from tiler.render.renderer import Renderer
@@ -90,14 +90,14 @@ async def lifespan(app: FastAPI):
             viewport=(params.tile_width, params.tiling.height),
             temp_dir=settings.store_settings.temp_dir,
         )
-        capture = UrlCapture(settings.capture_settings, browser)
+        printer = PagePrinter(settings.capture_settings, browser)
 
         tiles = Tiles(store, blobs, renderer, settings.render_settings)
         ingester = Ingester(
             store,
             blobs,
             renderer,
-            capture,
+            printer,
             tiles,
             schema,
             render_version=render_version,
@@ -105,8 +105,8 @@ async def lifespan(app: FastAPI):
         )
         revision = Revision(store, blobs, renderer, tiles, settings.revision_settings, render_version=render_version)
 
-        await capture.start(browser=settings.render_settings.browser_enabled)
-        stack.push_async_callback(capture.stop)
+        await printer.start(browser=settings.render_settings.browser_enabled)
+        stack.push_async_callback(printer.stop)
 
         await pool.start()
         stack.push_async_callback(pool.stop)
@@ -123,7 +123,7 @@ async def lifespan(app: FastAPI):
         app.state.store = store
         app.state.blobs = blobs
         app.state.pool = pool
-        app.state.capture = capture
+        app.state.printer = printer
         app.state.tiles = tiles
         app.state.ingester = ingester
         app.state.revision = revision

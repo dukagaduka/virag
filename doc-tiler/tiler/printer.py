@@ -20,10 +20,10 @@ from tiler.errors import bad_gateway, forbidden, gateway_timeout
 from tiler.ssrf import BlockedTarget, SsrfPolicy
 from tiler.ssrf_proxy import GuardProxy
 
-log = logging.getLogger("tiler.capture")
+log = logging.getLogger("tiler.printer")
 
 
-class UrlCapture:
+class PagePrinter:
     """Owns Chromium and the SSRF guard proxy it fetches through."""
 
 
@@ -35,7 +35,7 @@ class UrlCapture:
 
     @property
     def proxied(self) -> bool:
-        """Whether captures go through the guard proxy (Chromium needs per-context proxies)."""
+        """Whether URLs are fetched through the guard proxy (Chromium needs per-context proxies)."""
         return self.guard_proxy is not None
 
 
@@ -58,7 +58,7 @@ class UrlCapture:
             await self.guard_proxy.stop()
 
 
-    async def capture(self, url: str) -> bytes:
+    async def print_url(self, url: str) -> bytes:
         """Validate `url` against the SSRF policy and print its page to PDF."""
         try:
             target = await self.policy.check_url(url)
@@ -74,14 +74,14 @@ class UrlCapture:
             blob = await self.browser.print_url(url, proxy)
 
         if self.guard_proxy is not None and self.guard_proxy.blocked:
-            # Subresources may have been blocked; surface it without failing the capture.
+            # Subresources may have been blocked; surface it without failing the print.
             log.info("SSRF guard blocked %d subrequests", len(self.guard_proxy.blocked))
             self.guard_proxy.blocked.clear()
 
         return blob
 
 
-    async def convert(self, path: str | Path) -> bytes:
+    async def print_mhtml(self, path: str | Path) -> bytes:
         """Print the MHTML archive in the file at `path` to PDF."""
         async with self.browser_errors():
             return await self.browser.print_mhtml(str(path))

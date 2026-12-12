@@ -85,7 +85,7 @@ timeout=...)`, awaited through `asyncio.wrap_future`.
 The render pool uses the **`spawn`** start method: the parent runs an event loop and
 Playwright threads, and forking those into workers deadlocks.
 
-### The Renderer, readers and the RenderPool
+### The Renderer, documents and the RenderPool
 
 Every document, whatever its format, is **one image of width `W` and height `H`**, and
 a tile is a run of its rows `[offset, offset + height)`. The service works on that
@@ -101,23 +101,24 @@ exhaustion, a failure or a consumer that went away, the ones still rendering are
 and waited for. The Renderer also records every render in the metrics (`path` = ingest
 / tiles / revise).
 
-How the rows are produced is the business of the format's **reader**
-(`render/readers.py`), which exists only inside the render workers:
+How the rows are produced is the business of the **document** itself
+(`render/documents.py`), an object that exists only inside the render workers — it cuts
+itself (`cut`) and renders a tile (`render`):
 
-- `PdfReader` stacks the pages top to bottom — where each page sits is known to it
+- `PdfDocument` stacks the pages top to bottom — where each page sits is known to it
   alone — and rasterizes just the requested rows of a page from its display list (the
   page is parsed once), at `TILER_PDF_DPI` but never wider than 4 × `W`, then
   downscales them to `W`;
-- `ImageReader` decodes the image once (a JPEG straight at a 1/2ᵏ scale when that
+- `ImageDocument` decodes the image once (a JPEG straight at a 1/2ᵏ scale when that
   still covers `W`) and crops.
-- A web page has no reader of its own: it is printed to PDF when it is ingested
-  (`capture.py`, `BrowserPool.print_url` / `print_mhtml`) and is a PDF from then on.
+- A web page has no class of its own: it is printed to PDF when it is ingested
+  (`printer.py`, `BrowserPool.print_url` / `print_mhtml`) and is a PDF from then on.
   `BlobStore.source` says what a document's tiles are rendered from — for an MHTML
   upload the PDF stored next to its name, for any other document itself.
 
 `RenderPool` (`render/pool.py`) only executes: it runs a task in a render worker,
 bounds the work and keeps itself alive, and knows nothing about document types. A worker task names a document by type and path (never its
-bytes); the worker opens the reader for it and keeps it open between the tasks of one
+bytes); the worker opens the document and keeps it open between the tasks of one
 document, so a PDF stays parsed. The render params are the same for every task, so a
 worker gets them once, at start.
 
@@ -324,7 +325,7 @@ ends, `H = Σ new_h`. Pages may differ in size.
 `tile_num` in page order. The PDF slicing sizes join `render_version` only while
 slicing is on.
 
-Where the pages sit is not stored: the `PdfReader` works it out from the blob when it
+Where the pages sit is not stored: the `PdfDocument` works it out from the blob when it
 opens the document (page boxes only, no rasterization) and maps a tile's rows to their
 page.
 
@@ -611,7 +612,7 @@ tiler/
   ingest.py          # Ingester: a document's way into the store (spool, render, one commit) and out of it
   events.py          # what a tile stream consists of: Begin, Tile, Committed (Error on the wire); an event's NDJSON line
   tiles.py           # Tiles: a stored doc's tiles by its id, rendered from its blob (one tile, or its event stream); the tile cache
-  capture.py         # web pages into documents: SSRF policy + guard proxy + Chromium; a URL or an MHTML upload printed to PDF
+  printer.py         # PagePrinter: web pages into documents — SSRF policy + guard proxy + Chromium; a URL or an MHTML upload printed to PDF
   browser.py         # Chromium: BrowserPool loads a page, Tab makes it ready and prints it
   metadata.py        # the declared metadata schema: MetadataSchema (load, validation, CREATE INDEX statements) and its Fields (expr, coerce)
   revision.py        # serving gate + the job that brings stored docs to the current render_version
@@ -622,9 +623,9 @@ tiler/
   request_id.py      # RequestId: the request's id (X-Request-ID, virag sends its own) in every log line and on every answer; the access line
   api/  deps.py  ingest.py  tiles.py  docs.py  metadata.py  search.py  revision.py  ops.py
   render/ renderer.py   # Renderer: the one way from a document's file to its tiles — cut, tiles; batches and their order; records the renders
-          readers.py    # DocumentReader: PdfReader, ImageReader — a format read as one image, inside a worker
+          documents.py  # Document: PdfDocument, ImageDocument — a document as one image, inside a worker: its cut, its rows, a tile
           pool.py       # RenderPool: pebble process pool (memory cap, timeout), bulk slots
-          worker.py     # Worker: what runs in a worker process — its tasks (cut a document, render its tiles) and the reader it keeps open
+          worker.py     # Worker: what runs in a worker process — its tasks (cut a document, render its tiles) and the document it keeps open
           params.py     # RenderParams: the geometry and pixel settings as the render layer (and every worker) takes them
           pixels.py  geometry.py  types.py  # pixel primitives; Tile/Tiling; result dataclasses
   store/  blobs.py  meta.py  cache.py

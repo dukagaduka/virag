@@ -10,9 +10,9 @@ anew, a request for a stored doc's tiles — asks here, and there are two things
 
 `cut` measures the document and cuts it into tiles; `tiles` renders the tiles of a cut,
 in tile order — of the one just made, or of a stored doc's, kept since its ingest.
-Whatever its format, a document is one image `TILE_WIDTH` wide: how a format is cut and
-read is its reader's business (`readers.py`), inside the render workers. The Renderer
-knows no format: it splits the work into tasks for the RenderPool and keeps the order.
+Whatever its format, a document is one image `TILE_WIDTH` wide: how it is cut and read
+is its own business (`documents.py`), inside the render workers. The Renderer knows no
+format: it splits the work into tasks for the RenderPool and keeps the order.
 
 The callers differ only in what they pass. `bulk` marks background work, held to the
 pool's bulk slots so that an interactive request never queues behind it. What becomes
@@ -35,9 +35,9 @@ import anyio
 
 from tiler import metrics
 from tiler.models import DocType
+from tiler.render.documents import DOCUMENTS
 from tiler.render.geometry import Tile
 from tiler.render.pool import RenderPool
-from tiler.render.readers import READERS
 from tiler.render.types import EncodedImage, RenderedTile
 from tiler.render.worker import Worker
 
@@ -117,12 +117,12 @@ class Renderer:
     # ------------------------------------------------------------------ #
     def _batches(self, doc_type: DocType, cut: list[Tile], slots: int) -> list[list[Tile]]:
         """How the tiles split into render tasks (in order): even chunks across the
-        slots, at most MAX_BATCH tiles each; a document whose reader cannot split stays
-        one task."""
+        slots, at most MAX_BATCH tiles each; a document that cannot be split stays one
+        task."""
         if not cut:
             return []
 
-        if not READERS[doc_type].splits_batches:
+        if not DOCUMENTS[doc_type].splits_batches:
             return [cut]
 
         size = max(1, min(self.MAX_BATCH, math.ceil(len(cut) / slots)))

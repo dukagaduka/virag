@@ -69,7 +69,7 @@ async def readyz(request: Request) -> Response:
     if not pool_ok:
         ok = False
 
-    browser = state.capture.browser
+    browser = state.printer.browser
 
     if state.settings.render_settings.browser_enabled:
         checks["browser"] = "ok" if browser.available else f"unavailable: {browser.start_error}"
@@ -126,13 +126,13 @@ async def info(request: Request) -> dict[str, Any]:
             "url_allow_private": capture.url_allow_private,
             "allow_delete": settings.api_settings.allow_delete,
             "keep_mhtml": settings.store_settings.keep_mhtml,
-            "ssrf_guard_proxy": state.capture.guard_proxy.url if state.capture.guard_proxy else None,
+            "ssrf_guard_proxy": state.printer.guard_proxy.url if state.printer.guard_proxy else None,
         },
         "pools": {
             "browsers": render.browsers,
             "render_workers": render.render_workers,
             "bulk_render_workers": render.bulk_render_workers,
-            "browser_available": state.capture.browser.available,
+            "browser_available": state.printer.browser.available,
             "render_worker_memory": render.render_worker_memory,
             "render_timeout_sec": render.render_timeout_sec,
             "render_worker_restarts": state.pool.worker_restarts,

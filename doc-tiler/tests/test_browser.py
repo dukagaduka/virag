@@ -165,13 +165,13 @@ async def test_a_stored_page_is_not_printed_again(browser_env, tmp_path):
     async with running_app(browser_env) as (client, state):
         blob = mhtml_fixture(rows=6)
         first = (await client.post("/doc", **mhtml_form(blob))).json()
-        pages_loaded = state.capture.browser._renders
+        pages_loaded = state.printer.browser._renders
 
         again = (await client.post("/doc", **mhtml_form(blob))).json()
 
         assert again["result"] == "idempotent"
         assert again["doc_id"] == first["doc_id"]
-        assert state.capture.browser._renders == pages_loaded
+        assert state.printer.browser._renders == pages_loaded
 
 
 async def test_tiles_of_a_web_page_need_no_chromium(browser_env, tmp_path):
@@ -180,7 +180,7 @@ async def test_tiles_of_a_web_page_need_no_chromium(browser_env, tmp_path):
         blob = mhtml_fixture(rows=12)
         manifest = await ingest_tiles(client, mhtml_form(blob))
         await state.tiles.cache.invalidate(lambda key: True)
-        await state.capture.browser.stop()
+        await state.printer.browser.stop()
 
         for tile in manifest["tiles"]:
             got = await client.get(f"/doc/{manifest['doc_id']}/tiles/{tile['tile_num']}")
@@ -322,7 +322,7 @@ async def test_a_cancelled_request_releases_its_context(browser_env):
     """A context held by a cancelled request is closed and counted out: a count that
     stays up would keep the next recycle of Chromium waiting for ever."""
     async with running_app(browser_env) as (client, state):
-        browser = state.capture.browser
+        browser = state.printer.browser
 
         await _cancel_while_holding_a_context(browser)
 
@@ -333,7 +333,7 @@ async def test_a_cancelled_request_releases_its_context(browser_env):
 async def test_a_cancelled_request_releases_its_context_of_a_dead_chromium(browser_env):
     """The same when Chromium is gone by then: closing the context must not hang."""
     async with running_app(browser_env) as (client, state):
-        browser = state.capture.browser
+        browser = state.printer.browser
 
         await _cancel_while_holding_a_context(browser, kill_chromium=True)
 

@@ -30,10 +30,10 @@ from typing import Any, AsyncIterator
 import anyio
 
 from tiler import events, media, metrics
-from tiler.capture import UrlCapture
 from tiler.errors import ApiError, bad_request, conflict
 from tiler.metadata import MetadataSchema
 from tiler.models import DocType
+from tiler.printer import PagePrinter
 from tiler.render.renderer import Renderer
 from tiler.store.blobs import BlobStore, Incoming
 from tiler.store.meta import DocRow, MetaStore, TileRow
@@ -51,7 +51,7 @@ class Ingester:
         store: MetaStore,
         blobs: BlobStore,
         renderer: Renderer,
-        capture: UrlCapture,
+        printer: PagePrinter,
         tiles: Tiles,
         schema: MetadataSchema,
         *,
@@ -62,7 +62,7 @@ class Ingester:
         self.store    = store
         self.blobs    = blobs
         self.renderer = renderer
-        self.capture  = capture
+        self.printer  = printer
         self.tiles    = tiles
         self.schema   = schema
 
@@ -151,7 +151,7 @@ class Ingester:
                 if not url:
                     raise bad_request("url is required when doc_type=URL", "MISSING_URL")
 
-                upload = await self.blobs.spool(await self.capture.capture(url))
+                upload = await self.blobs.spool(await self.printer.print_url(url))
                 effective_type = DocType.PDF
                 source_url = url
                 mime = media.MIME_BY_TYPE[DocType.PDF]
@@ -244,7 +244,7 @@ class Ingester:
             yield begin
 
             if read_as != effective_type:
-                pdf = await self.blobs.spool(await self.capture.convert(upload.path))
+                pdf = await self.blobs.spool(await self.printer.print_mhtml(upload.path))
 
             rendered_file = pdf or upload
             staged: list[TileRow] = []

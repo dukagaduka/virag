@@ -1,14 +1,14 @@
-"""Document readers: a stored document read as one image `TILE_WIDTH` wide.
+"""Documents: a stored document as a render worker sees it — one image `TILE_WIDTH` wide.
 
-A reader knows one format. It answers how tall the document image is and how it is cut
-into tiles (`cut`), and hands out rows `[y0, y1)` of it (`read`). How it gets them is
-its own business — a PDF stacks its pages and rasterizes just the rows asked for, an
-image crops its decoded pixels.
+A document knows its format. It answers how tall its image is and how it is cut into
+tiles (`cut`), hands out rows `[y0, y1)` of it (`read`) and renders a tile: those rows as
+a JPEG (`render`). How it gets the rows is its own business — a PDF stacks its pages and
+rasterizes just the rows asked for, an image crops its decoded pixels.
 
-Readers live inside the render workers: a worker creates one from the document's type
-and path, keeps it open between the tasks of one document, and nothing of it ever
-crosses a process boundary. A web page has no reader: it is printed to PDF when it is
-ingested (`tiler/browser.py`) and read as one.
+Documents live inside the render workers: a worker opens one from its type and path,
+keeps it open between the tasks of that document, and nothing of it ever crosses a
+process boundary. A web page has no class here: it is printed to PDF when it is ingested
+(`tiler/browser.py`) and is a PDF from then on.
 """
 
 from __future__ import annotations
@@ -27,14 +27,18 @@ from PIL import Image
 from tiler.models import DocType
 from tiler.render.geometry import Tile, resized_height
 from tiler.render.params import RenderParams
-from tiler.render.pixels import DecodeError, EmptyDocument, RenderTooLarge, crop_rows, fit_width, open_image
+from tiler.render.pixels import DecodeError, EmptyDocument, RenderTooLarge, crop_rows, fit_width, open_image, to_jpeg
+from tiler.render.types import EncodedImage
 
 
-class DocumentReader(ABC):
-    """A stored document at `path`, read as one image `params.tile_width` wide.
+class Document(ABC):
+    """The stored document in the file at `path`, as one image `params.tile_width` wide.
 
     Whatever it opens it keeps until `trim()` (between tasks) or `close()`.
     """
+
+    # JPEG cannot hold an image taller than this.
+    MAX_JPEG_SIDE = 65_500
 
     # Whether one task may take only part of the document's tiles. False when reading
     # any tile costs decoding the whole document anyway (an image).
@@ -56,19 +60,29 @@ class DocumentReader(ABC):
         """Rows `[y0, y1)` of the document image."""
 
 
+    def render(self, tile: Tile) -> EncodedImage:
+        """One tile: its rows, read and encoded."""
+        if tile.height > self.MAX_JPEG_SIDE:
+            raise DecodeError(f"tile {tile.num} is {tile.height} px tall; JPEG allows {self.MAX_JPEG_SIDE}")
+
+        image = self.read(tile.offset, tile.offset + tile.height)
+
+        return EncodedImage(height=image.height, jpeg=to_jpeg(image, self.params.jpeg_quality))
+
+
     def trim(self) -> None:
         """Drop per-task state (decoded pixels, display lists) between tasks."""
 
 
     def close(self) -> None:
-        """Release everything the reader holds."""
+        """Release everything the document holds."""
         self.trim()
 
 
 # --------------------------------------------------------------------------- #
 # PDF
 # --------------------------------------------------------------------------- #
-class PdfReader(DocumentReader):
+class PdfDocument(Document):
     """Pages stacked top to bottom at tile width; where each page sits is known only here.
 
     A page renders at `pdf_dpi`, capped at `max_supersample` tile widths, from its
@@ -91,7 +105,7 @@ class PdfReader(DocumentReader):
     def __init__(self, path: str, params: RenderParams):
         super().__init__(path, params)
         self._doc: Any = None
-        self._pages: list[PdfReader._Page] | None = None
+        self._pages: list[PdfDocument._Page] | None = None
         self._drawn: tuple[int, Any] | None = None  # (page number, its display list)
 
 
@@ -164,7 +178,7 @@ class PdfReader(DocumentReader):
         document is open."""
         if self._pages is None:
             doc = self._open()
-            pages: list[PdfReader._Page] = []
+            pages: list[PdfDocument._Page] = []
             top = 0
 
             try:
@@ -280,7 +294,7 @@ class PdfReader(DocumentReader):
 # --------------------------------------------------------------------------- #
 # Images
 # --------------------------------------------------------------------------- #
-class ImageReader(DocumentReader):
+class ImageDocument(Document):
     """The image decoded once per task (a JPEG at a reduced scale when it can be) and
     resized to tile width; a read crops its rows."""
 
@@ -318,8 +332,8 @@ class ImageReader(DocumentReader):
         self._image = None
 
 
-# The reader of each document type the render workers read on their own.
-READERS: dict[DocType, type[DocumentReader]] = {
-    DocType.PDF: PdfReader,
-    DocType.IMG: ImageReader,
+# The class of each stored document type.
+DOCUMENTS: dict[DocType, type[Document]] = {
+    DocType.PDF: PdfDocument,
+    DocType.IMG: ImageDocument,
 }
